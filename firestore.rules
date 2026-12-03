@@ -1,0 +1,543 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 0: Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Pillar 3: Hardened global primitives
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidPeriod(period) {
+      return period is string && period.size() == 7 && period.matches('^[0-9]{4}-[0-9]{2}$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isOptionalString(data, key, maxLen) {
+      return !(key in data) || data[key] == null || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    function isOptionalNumber(data, key, minVal, maxVal) {
+      return !(key in data) || data[key] == null || (data[key] is number && data[key] >= minVal && data[key] <= maxVal);
+    }
+
+    function isBoundedStringList(arr, maxLen) {
+      return arr is list && arr.size() <= maxLen && (arr.size() == 0 || arr[0] is string);
+    }
+
+    function isBoundedMapList(arr, maxLen) {
+      return arr is list && arr.size() <= maxLen && (arr.size() == 0 || arr[0] is map);
+    }
+
+    // Pillar 2: Validation Blueprints (one per entity)
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['userId', 'displayName', 'currency', 'theme', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'displayName', 'email', 'currency', 'theme', 'monthlyExpenseBudget', 'emergencyFundTargetMonths', 'targetSavingsRatio', 'createdAt', 'updatedAt'])
+        && data.userId == userId
+        && isValidString(data.displayName, 1, 120)
+        && isOptionalString(data, 'email', 200)
+        && isValidString(data.currency, 1, 12)
+        && data.theme in ['dark', 'light']
+        && isOptionalNumber(data, 'monthlyExpenseBudget', 0, 1000000000000)
+        && isOptionalNumber(data, 'emergencyFundTargetMonths', 1, 60)
+        && isOptionalNumber(data, 'targetSavingsRatio', 0, 100)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDivision(data, userId, divisionId) {
+      return data.keys().hasAll(['id', 'userId', 'name', 'weight', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'userId', 'name', 'weight', 'description', 'createdAt', 'updatedAt'])
+        && data.id == divisionId
+        && data.userId == userId
+        && isValidString(data.name, 1, 100)
+        && data.weight is number && data.weight >= 0 && data.weight <= 100
+        && isOptionalString(data, 'description', 300)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidKpi(data, userId, kpiId) {
+      return data.keys().hasAll(['id', 'userId', 'divisionId', 'name', 'target', 'unit', 'weight', 'allowOverachievement', 'period', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'userId', 'divisionId', 'name', 'target', 'actual', 'unit', 'weight', 'allowOverachievement', 'period', 'evidence', 'notes', 'createdAt', 'updatedAt'])
+        && data.id == kpiId
+        && data.userId == userId
+        && isValidId(data.divisionId)
+        && isValidString(data.name, 1, 160)
+        && data.target is number && data.target > 0 && data.target <= 1000000000000
+        && isOptionalNumber(data, 'actual', 0, 1000000000000)
+        && isValidString(data.unit, 1, 40)
+        && data.weight is number && data.weight >= 0 && data.weight <= 100
+        && data.allowOverachievement is bool
+        && isValidPeriod(data.period)
+        && isOptionalString(data, 'evidence', 500)
+        && isOptionalString(data, 'notes', 1000)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidVision(data, userId, visionId) {
+      return data.keys().hasAll(['id', 'userId', 'category', 'title', 'description', 'targetYear', 'priority', 'progress', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'userId', 'category', 'title', 'description', 'targetYear', 'priority', 'progress', 'linkedGoalIds', 'createdAt', 'updatedAt'])
+        && data.id == visionId
+        && data.userId == userId
+        && isValidString(data.category, 1, 64)
+        && isValidString(data.title, 1, 160)
+        && isValidString(data.description, 1, 2000)
+        && data.targetYear is number && data.targetYear >= 2024 && data.targetYear <= 2060
+        && data.priority in ['high', 'medium', 'low']
+        && data.progress is number && data.progress >= 0 && data.progress <= 100
+        && (!('linkedGoalIds' in data) || isBoundedStringList(data.linkedGoalIds, 30))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidGoal(data, userId, goalId) {
+      return data.keys().hasAll(['id', 'userId', 'level', 'divisionId', 'title', 'startDate', 'targetDate', 'baseline', 'targetValue', 'actualValue', 'priority', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'userId', 'level', 'visionId', 'parentId', 'divisionId', 'title', 'description', 'startDate', 'targetDate', 'baseline', 'targetValue', 'actualValue', 'unit', 'priority', 'status', 'postponedCount', 'evidence', 'dependencyIds', 'createdAt', 'updatedAt'])
+        && data.id == goalId
+        && data.userId == userId
+        && data.level in ['annual', 'quarterly', 'monthly']
+        && isOptionalString(data, 'visionId', 128)
+        && isOptionalString(data, 'parentId', 128)
+        && isValidId(data.divisionId)
+        && isValidString(data.title, 1, 180)
+        && isOptionalString(data, 'description', 1500)
+        && isValidString(data.startDate, 8, 20)
+        && isValidString(data.targetDate, 8, 20)
+        && data.baseline is number
+        && data.targetValue is number
+        && data.actualValue is number
+        && isOptionalString(data, 'unit', 40)
+        && data.priority in ['high', 'medium', 'low']
+        && data.status in ['active', 'postponed', 'completed', 'cancelled']
+        && isOptionalNumber(data, 'postponedCount', 0, 100)
+        && isOptionalString(data, 'evidence', 600)
+        && (!('dependencyIds' in data) || isBoundedStringList(data.dependencyIds, 20))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAction(data, userId, actionId) {
+      return data.keys().hasAll(['id', 'userId', 'title', 'horizon', 'divisionId', 'deadline', 'isTopPriority', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'userId', 'title', 'horizon', 'divisionId', 'kpiId', 'goalId', 'deadline', 'isTopPriority', 'status', 'notes', 'createdAt', 'updatedAt'])
+        && data.id == actionId
+        && data.userId == userId
+        && isValidString(data.title, 1, 200)
+        && data.horizon in ['daily', 'weekly', 'monthly']
+        && isValidId(data.divisionId)
+        && isOptionalString(data, 'kpiId', 128)
+        && isOptionalString(data, 'goalId', 128)
+        && isValidString(data.deadline, 8, 20)
+        && data.isTopPriority is bool
+        && data.status in ['todo', 'in_progress', 'done', 'deferred']
+        && isOptionalString(data, 'notes', 1000)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDailyLog(data, userId, logId) {
+      return data.keys().hasAll(['id', 'userId', 'date', 'time', 'divisionId', 'category', 'title', 'mood', 'satisfaction', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'userId', 'date', 'time', 'divisionId', 'category', 'title', 'numericValue', 'unit', 'mood', 'satisfaction', 'notes', 'photoThumbnail', 'createdAt', 'updatedAt'])
+        && data.id == logId
+        && data.userId == userId
+        && isValidString(data.date, 8, 20)
+        && isValidString(data.time, 4, 12)
+        && isValidId(data.divisionId)
+        && isValidString(data.category, 1, 80)
+        && isValidString(data.title, 1, 180)
+        && isOptionalNumber(data, 'numericValue', 0, 1000000000000)
+        && isOptionalString(data, 'unit', 40)
+        && data.mood is number && data.mood >= 1 && data.mood <= 5
+        && data.satisfaction is number && data.satisfaction >= 1 && data.satisfaction <= 5
+        && isOptionalString(data, 'notes', 1200)
+        && isOptionalString(data, 'photoThumbnail', 120000)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTransaction(data, userId, txId) {
+      return data.keys().hasAll(['id', 'userId', 'type', 'category', 'amount', 'date', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'userId', 'type', 'category', 'amount', 'date', 'notes', 'dedupeKey', 'createdAt', 'updatedAt'])
+        && data.id == txId
+        && data.userId == userId
+        && data.type in ['income', 'expense', 'saving', 'debt_payment']
+        && isValidString(data.category, 1, 80)
+        && data.amount is number && data.amount > 0 && data.amount <= 1000000000000
+        && isValidString(data.date, 8, 20)
+        && isOptionalString(data, 'notes', 500)
+        && isOptionalString(data, 'dedupeKey', 160)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidFinanceState(data, userId, stateId) {
+      return data.keys().hasAll(['id', 'userId', 'emergencyFundCurrent', 'emergencyFundTarget', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'userId', 'emergencyFundCurrent', 'emergencyFundTarget', 'assets', 'liabilities', 'financialGoals', 'customIncomeCategories', 'customExpenseCategories', 'createdAt', 'updatedAt'])
+        && data.id == stateId
+        && data.userId == userId
+        && data.emergencyFundCurrent is number && data.emergencyFundCurrent >= 0
+        && data.emergencyFundTarget is number && data.emergencyFundTarget >= 0
+        && (!('assets' in data) || isBoundedMapList(data.assets, 50))
+        && (!('liabilities' in data) || isBoundedMapList(data.liabilities, 50))
+        && (!('financialGoals' in data) || isBoundedMapList(data.financialGoals, 30))
+        && (!('customIncomeCategories' in data) || isBoundedStringList(data.customIncomeCategories, 30))
+        && (!('customExpenseCategories' in data) || isBoundedStringList(data.customExpenseCategories, 40))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidBalanceAssessment(data, userId, assessmentId) {
+      return data.keys().hasAll(['id', 'userId', 'period', 'divisionId', 'importance', 'satisfaction', 'hoursPerWeek', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'userId', 'period', 'divisionId', 'importance', 'satisfaction', 'hoursPerWeek', 'notes', 'createdAt', 'updatedAt'])
+        && data.id == assessmentId
+        && data.userId == userId
+        && isValidPeriod(data.period)
+        && isValidId(data.divisionId)
+        && data.importance is number && data.importance >= 1 && data.importance <= 5
+        && data.satisfaction is number && data.satisfaction >= 1 && data.satisfaction <= 5
+        && data.hoursPerWeek is number && data.hoursPerWeek >= 0 && data.hoursPerWeek <= 168
+        && isOptionalString(data, 'notes', 600)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSnapshot(data, userId, snapshotId) {
+      return data.keys().hasAll(['id', 'userId', 'period', 'locked', 'dataCoveragePercent', 'correctionCount', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'userId', 'period', 'locked', 'overallKpiScore', 'lifeBalanceScore', 'dataCoveragePercent', 'netWorth', 'savingsRatio', 'totalIncome', 'totalExpenses', 'divisionScores', 'correctionCount', 'lastAuditRecordId', 'summaryNote', 'createdAt', 'updatedAt'])
+        && data.id == snapshotId
+        && data.period == snapshotId
+        && isValidPeriod(data.period)
+        && data.userId == userId
+        && data.locked == true
+        && isOptionalNumber(data, 'overallKpiScore', 0, 200)
+        && isOptionalNumber(data, 'lifeBalanceScore', 0, 100)
+        && data.dataCoveragePercent is number && data.dataCoveragePercent >= 0 && data.dataCoveragePercent <= 100
+        && isOptionalNumber(data, 'netWorth', -1000000000000, 1000000000000)
+        && isOptionalNumber(data, 'savingsRatio', -1000, 1000)
+        && isOptionalNumber(data, 'totalIncome', 0, 1000000000000)
+        && isOptionalNumber(data, 'totalExpenses', 0, 1000000000000)
+        && (!('divisionScores' in data) || data.divisionScores is map)
+        && data.correctionCount is number && data.correctionCount >= 0
+        && isOptionalString(data, 'lastAuditRecordId', 128)
+        && isOptionalString(data, 'summaryNote', 1500)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAuditRecord(data, userId, auditId) {
+      return data.keys().hasAll(['id', 'userId', 'snapshotId', 'fieldPath', 'oldValue', 'newValue', 'reason', 'createdAt'])
+        && data.keys().hasOnly(['id', 'userId', 'snapshotId', 'fieldPath', 'oldValue', 'newValue', 'reason', 'createdAt'])
+        && data.id == auditId
+        && data.userId == userId
+        && isValidPeriod(data.snapshotId)
+        && isValidString(data.fieldPath, 1, 120)
+        && isValidString(data.oldValue, 1, 500)
+        && isValidString(data.newValue, 1, 500)
+        && isValidString(data.reason, 3, 600)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidAIRecommendation(data, userId, recId) {
+      return data.keys().hasAll(['id', 'userId', 'mode', 'title', 'summary', 'confidenceLevel', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'userId', 'mode', 'title', 'summary', 'confidenceLevel', 'items', 'createdAt', 'updatedAt'])
+        && data.id == recId
+        && data.userId == userId
+        && isValidString(data.mode, 1, 64)
+        && isValidString(data.title, 1, 200)
+        && isValidString(data.summary, 1, 4000)
+        && data.confidenceLevel in ['high', 'medium', 'low']
+        && (!('items' in data) || isBoundedMapList(data.items, 20))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAlert(data, userId, alertId) {
+      return data.keys().hasAll(['id', 'userId', 'ruleCode', 'severity', 'status', 'condition', 'supportingData', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'userId', 'ruleCode', 'severity', 'status', 'condition', 'supportingData', 'createdAt', 'updatedAt'])
+        && data.id == alertId
+        && data.userId == userId
+        && isValidString(data.ruleCode, 1, 64)
+        && data.severity in ['high', 'medium', 'low']
+        && data.status in ['active', 'acknowledged', 'dismissed']
+        && isValidString(data.condition, 1, 300)
+        && isValidString(data.supportingData, 1, 600)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Pillar 6: Strictly Owner-Isolated User Document & Subcollections
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if false;
+      allow create: if isOwner(userId) && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isOwner(userId) && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'currency', 'theme', 'monthlyExpenseBudget', 'emergencyFundTargetMonths', 'targetSavingsRatio', 'updatedAt']);
+      allow delete: if isOwner(userId) && isValidId(userId);
+
+      match /divisions/{divisionId} {
+        allow get: if isOwner(userId) && isValidId(divisionId);
+        allow list: if isOwner(userId) && resource.data.userId == request.auth.uid;
+        allow create: if isOwner(userId) && isValidId(divisionId)
+          && isValidDivision(incoming(), userId, divisionId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+        allow update: if isOwner(userId) && isValidId(divisionId)
+          && isValidDivision(incoming(), userId, divisionId)
+          && incoming().id == existing().id
+          && incoming().userId == existing().userId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'weight', 'description', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(divisionId);
+      }
+
+      match /kpis/{kpiId} {
+        allow get: if isOwner(userId) && isValidId(kpiId);
+        allow list: if isOwner(userId) && resource.data.userId == request.auth.uid;
+        allow create: if isOwner(userId) && isValidId(kpiId)
+          && isValidKpi(incoming(), userId, kpiId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+        allow update: if isOwner(userId) && isValidId(kpiId)
+          && isValidKpi(incoming(), userId, kpiId)
+          && incoming().id == existing().id
+          && incoming().userId == existing().userId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'target', 'actual', 'unit', 'weight', 'allowOverachievement', 'evidence', 'notes', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(kpiId);
+      }
+
+      match /visions/{visionId} {
+        allow get: if isOwner(userId) && isValidId(visionId);
+        allow list: if isOwner(userId) && resource.data.userId == request.auth.uid;
+        allow create: if isOwner(userId) && isValidId(visionId)
+          && isValidVision(incoming(), userId, visionId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+        allow update: if isOwner(userId) && isValidId(visionId)
+          && isValidVision(incoming(), userId, visionId)
+          && incoming().id == existing().id
+          && incoming().userId == existing().userId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['category', 'title', 'description', 'targetYear', 'priority', 'progress', 'linkedGoalIds', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(visionId);
+      }
+
+      match /goals/{goalId} {
+        allow get: if isOwner(userId) && isValidId(goalId);
+        allow list: if isOwner(userId) && resource.data.userId == request.auth.uid;
+        allow create: if isOwner(userId) && isValidId(goalId)
+          && isValidGoal(incoming(), userId, goalId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+        allow update: if isOwner(userId) && isValidId(goalId)
+          && isValidGoal(incoming(), userId, goalId)
+          && incoming().id == existing().id
+          && incoming().userId == existing().userId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['visionId', 'parentId', 'divisionId', 'title', 'description', 'startDate', 'targetDate', 'baseline', 'targetValue', 'actualValue', 'unit', 'priority', 'status', 'postponedCount', 'evidence', 'dependencyIds', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(goalId);
+      }
+
+      match /actions/{actionId} {
+        allow get: if isOwner(userId) && isValidId(actionId);
+        allow list: if isOwner(userId) && resource.data.userId == request.auth.uid;
+        allow create: if isOwner(userId) && isValidId(actionId)
+          && isValidAction(incoming(), userId, actionId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+        allow update: if isOwner(userId) && isValidId(actionId)
+          && isValidAction(incoming(), userId, actionId)
+          && incoming().id == existing().id
+          && incoming().userId == existing().userId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'horizon', 'divisionId', 'kpiId', 'goalId', 'deadline', 'isTopPriority', 'status', 'notes', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(actionId);
+      }
+
+      match /dailyLogs/{logId} {
+        allow get: if isOwner(userId) && isValidId(logId);
+        allow list: if isOwner(userId) && resource.data.userId == request.auth.uid;
+        allow create: if isOwner(userId) && isValidId(logId)
+          && isValidDailyLog(incoming(), userId, logId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+        allow update: if isOwner(userId) && isValidId(logId)
+          && isValidDailyLog(incoming(), userId, logId)
+          && incoming().id == existing().id
+          && incoming().userId == existing().userId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['date', 'time', 'divisionId', 'category', 'title', 'numericValue', 'unit', 'mood', 'satisfaction', 'notes', 'photoThumbnail', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(logId);
+      }
+
+      match /transactions/{txId} {
+        allow get: if isOwner(userId) && isValidId(txId);
+        allow list: if isOwner(userId) && resource.data.userId == request.auth.uid;
+        allow create: if isOwner(userId) && isValidId(txId)
+          && isValidTransaction(incoming(), userId, txId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+        allow update: if isOwner(userId) && isValidId(txId)
+          && isValidTransaction(incoming(), userId, txId)
+          && incoming().id == existing().id
+          && incoming().userId == existing().userId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['type', 'category', 'amount', 'date', 'notes', 'dedupeKey', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(txId);
+      }
+
+      match /financeState/{stateId} {
+        allow get: if isOwner(userId) && isValidId(stateId);
+        allow list: if isOwner(userId) && resource.data.userId == request.auth.uid;
+        allow create: if isOwner(userId) && isValidId(stateId)
+          && isValidFinanceState(incoming(), userId, stateId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+        allow update: if isOwner(userId) && isValidId(stateId)
+          && isValidFinanceState(incoming(), userId, stateId)
+          && incoming().id == existing().id
+          && incoming().userId == existing().userId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['emergencyFundCurrent', 'emergencyFundTarget', 'assets', 'liabilities', 'financialGoals', 'customIncomeCategories', 'customExpenseCategories', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(stateId);
+      }
+
+      match /balanceAssessments/{assessmentId} {
+        allow get: if isOwner(userId) && isValidId(assessmentId);
+        allow list: if isOwner(userId) && resource.data.userId == request.auth.uid;
+        allow create: if isOwner(userId) && isValidId(assessmentId)
+          && isValidBalanceAssessment(incoming(), userId, assessmentId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+        allow update: if isOwner(userId) && isValidId(assessmentId)
+          && isValidBalanceAssessment(incoming(), userId, assessmentId)
+          && incoming().id == existing().id
+          && incoming().userId == existing().userId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['importance', 'satisfaction', 'hoursPerWeek', 'notes', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(assessmentId);
+      }
+
+      // Pillar 7: Immutable Monthly Snapshots with Atomic Audited Correction Only
+      match /snapshots/{snapshotId} {
+        allow get: if isOwner(userId) && isValidPeriod(snapshotId);
+        allow list: if isOwner(userId) && resource.data.userId == request.auth.uid;
+        allow create: if isOwner(userId) && isValidPeriod(snapshotId)
+          && isValidSnapshot(incoming(), userId, snapshotId)
+          && incoming().correctionCount == 0
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+        allow update: if isOwner(userId) && isValidPeriod(snapshotId)
+          && isValidSnapshot(incoming(), userId, snapshotId)
+          && incoming().id == existing().id
+          && incoming().period == existing().period
+          && incoming().userId == existing().userId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().correctionCount == existing().correctionCount + 1
+          && ('lastAuditRecordId' in incoming())
+          && isValidId(incoming().lastAuditRecordId)
+          && incoming().diff(existing()).affectedKeys().hasOnly(['overallKpiScore', 'lifeBalanceScore', 'netWorth', 'savingsRatio', 'totalIncome', 'totalExpenses', 'divisionScores', 'summaryNote', 'correctionCount', 'lastAuditRecordId', 'updatedAt'])
+          && existsAfter(/databases/$(database)/documents/users/$(userId)/auditRecords/$(incoming().lastAuditRecordId));
+        allow delete: if false;
+      }
+
+      // Append-Only Audit Trail
+      match /auditRecords/{auditId} {
+        allow get: if isOwner(userId) && isValidId(auditId);
+        allow list: if isOwner(userId) && resource.data.userId == request.auth.uid;
+        allow create: if isOwner(userId) && isValidId(auditId)
+          && isValidAuditRecord(incoming(), userId, auditId)
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+        allow update, delete: if false;
+      }
+
+      match /aiRecommendations/{recId} {
+        allow get: if isOwner(userId) && isValidId(recId);
+        allow list: if isOwner(userId) && resource.data.userId == request.auth.uid;
+        allow create: if isOwner(userId) && isValidId(recId)
+          && isValidAIRecommendation(incoming(), userId, recId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+        allow update: if isOwner(userId) && isValidId(recId)
+          && isValidAIRecommendation(incoming(), userId, recId)
+          && incoming().id == existing().id
+          && incoming().userId == existing().userId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['items', 'summary', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(recId);
+      }
+
+      match /alerts/{alertId} {
+        allow get: if isOwner(userId) && isValidId(alertId);
+        allow list: if isOwner(userId) && resource.data.userId == request.auth.uid;
+        allow create: if isOwner(userId) && isValidId(alertId)
+          && isValidAlert(incoming(), userId, alertId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+        allow update: if isOwner(userId) && isValidId(alertId)
+          && isValidAlert(incoming(), userId, alertId)
+          && incoming().id == existing().id
+          && incoming().userId == existing().userId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(alertId);
+      }
+    }
+  }
+}

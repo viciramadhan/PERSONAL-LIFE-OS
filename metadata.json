@@ -1,0 +1,6 @@
+{
+  "name": "PERSONAL LIFE OS",
+  "description": "Your Life. Your Direction. Your Intelligence. Sistem operasi manajemen kehidupan holistik horizon 10 tahun dengan KPI Engine, Life Balance, Financial Center, dan AI Strategic Life Advisor.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -222,25 +222,67 @@ export function mapFirebaseAuthError(error: unknown): string {
   }
 }
 
+const FORBIDDEN_DEV_HOSTS = new Set(['localhost', '127.0.0.1', '0.0.0.0', '10.0.2.2', '::1']);
+
 /**
- * Returns the HTTPS API base URL for server requests.
- * On web/PWA uses same-origin relative paths; on native Capacitor Android uses VITE_API_BASE_URL.
+ * Validates that a configured production backend base URL is HTTPS and not a developer localhost address.
  */
-export function resolveApiUrl(endpointPath: string): string {
+export function validateProductionApiBaseUrl(rawUrl: string): { ok: true; origin: string } | { ok: false; error: string } {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) {
+    return { ok: false, error: 'URL backend produksi belum dikonfigurasi.' };
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:') {
+      return { ok: false, error: 'Konfigurasi server produksi wajib menggunakan HTTPS.' };
+    }
+    const hostname = parsed.hostname.toLowerCase();
+    if (FORBIDDEN_DEV_HOSTS.has(hostname) || hostname.endsWith('.local')) {
+      return {
+        ok: false,
+        error: 'URL backend produksi tidak boleh menggunakan localhost atau alamat lokal pengembang.',
+      };
+    }
+    return { ok: true, origin: parsed.origin };
+  } catch {
+    return { ok: false, error: 'Format VITE_API_BASE_URL tidak valid.' };
+  }
+}
+
+/**
+ * Returns the HTTPS API URL for server requests.
+ * - Web/PWA: uses same-origin relative `/api/*` when VITE_API_BASE_URL is empty, or validated HTTPS origin if set.
+ * - Native Capacitor Android: requires a build-time HTTPS VITE_API_BASE_URL (rejects localhost/HTTP/empty).
+ */
+export function resolveApiUrl(
+  endpointPath: string,
+  options?: { overrideBaseUrl?: string; overrideIsNative?: boolean }
+): string {
   const cleanEndpoint = endpointPath.startsWith('/') ? endpointPath : `/${endpointPath}`;
-  const configuredBase = (
-    (import.meta as unknown as { env?: Record<string, string | undefined> }).env?.VITE_API_BASE_URL || ''
-  ).trim();
+  const buildTimeBase =
+    typeof import.meta !== 'undefined' && import.meta.env && typeof import.meta.env.VITE_API_BASE_URL === 'string'
+      ? import.meta.env.VITE_API_BASE_URL
+      : '';
+  const configuredBase = (options?.overrideBaseUrl ?? buildTimeBase).trim();
 
   const isCapacitorNative =
-    typeof window !== 'undefined' &&
-    Boolean((window as unknown as { Capacitor?: { isNativePlatform?: () => boolean } }).Capacitor?.isNativePlatform?.());
+    options?.overrideIsNative ??
+    (typeof window !== 'undefined' &&
+      Boolean((window as unknown as { Capacitor?: { isNativePlatform?: () => boolean } }).Capacitor?.isNativePlatform?.()));
 
-  if (configuredBase && (isCapacitorNative || configuredBase.startsWith('https://'))) {
-    if (!configuredBase.startsWith('https://')) {
-      throw new Error('Konfigurasi server produksi wajib menggunakan HTTPS.');
+  if (configuredBase) {
+    const validated = validateProductionApiBaseUrl(configuredBase);
+    if (!validated.ok) {
+      throw new Error(validated.error);
     }
-    return `${configuredBase.replace(/\/+$/, '')}${cleanEndpoint}`;
+    return `${validated.origin}${cleanEndpoint}`;
+  }
+
+  if (isCapacitorNative) {
+    throw new Error(
+      'Aplikasi Android LIFORA memerlukan VITE_API_BASE_URL (URL HTTPS Cloud Run) saat proses build.'
+    );
   }
 
   return cleanEndpoint;

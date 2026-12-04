@@ -152,15 +152,31 @@ async function startServer() {
   const app = express();
   app.disable('x-powered-by');
 
-  // Strict Origin allowlist for native Capacitor Android WebView & configured production origins
+  // Strict Origin allowlist for native Capacitor Android WebView & configured Cloud Run production origins
   const allowedOrigins = new Set<string>([
     'https://localhost',
     'capacitor://localhost',
-    ...(process.env.ALLOWED_ORIGINS || '')
-      .split(',')
-      .map((s) => s.trim())
-      .filter((s) => s.startsWith('https://')),
   ]);
+  const rawOriginEntries = [
+    ...(process.env.ALLOWED_ORIGINS || '').split(','),
+    process.env.APP_URL || '',
+  ];
+  for (const rawEntry of rawOriginEntries) {
+    const trimmed = rawEntry.trim();
+    if (!trimmed) continue;
+    if (trimmed === 'https://localhost' || trimmed === 'capacitor://localhost') {
+      allowedOrigins.add(trimmed);
+      continue;
+    }
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol === 'https:' && parsed.hostname !== '127.0.0.1' && parsed.hostname !== '0.0.0.0') {
+        allowedOrigins.add(parsed.origin);
+      }
+    } catch {
+      // Ignore malformed origin entries safely
+    }
+  }
 
   // Baseline security headers & strict CORS for API routes (never wildcard *)
   app.use((req, res, next) => {
@@ -427,6 +443,10 @@ Sertakan juga 1 sampai 3 usulan konkret pada array "structuredItems" agar penggu
       console.error('Gemini chat error:', error instanceof Error ? error.message : 'Unknown error');
       res.status(502).json({ error: toFriendlyAdvisorError(error) });
     }
+  });
+
+  app.all('/api/*', (_req, res) => {
+    res.status(404).json({ error: 'Endpoint API tidak ditemukan.' });
   });
 
   const httpServer = http.createServer(app);

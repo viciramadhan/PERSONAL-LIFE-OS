@@ -4,9 +4,11 @@ import { runComprehensiveAudit, type AuditTestResult } from '../src/engines/audi
 import {
   evaluateAuthAccess,
   mapFirebaseAuthError,
+  resolveApiUrl,
   resolveSafeRedirectTab,
   validateEmail,
   validatePasswordStrength,
+  validateProductionApiBaseUrl,
   validateRegistrationInput,
 } from '../src/engines/authPolicy';
 import {
@@ -261,6 +263,39 @@ async function runAuthAndAndroidSecurityTests(): Promise<AuditTestResult[]> {
       netSec.includes('cleartextTrafficPermitted="false"') &&
       onlyAllowedPerms,
     `Package=${capCfg.appId}, TargetSDK=36, Permissions=${perms.join(', ')}, HTTPSOnly=true, AllowBackup=false`
+  );
+
+  // DEPLOY-CFG-01: Production HTTPS API URL resolution & developer localhost blocking
+  const prodValid = validateProductionApiBaseUrl('https://lifora-prod.asia-east1.run.app/');
+  const httpBlocked = !validateProductionApiBaseUrl('http://lifora-prod.asia-east1.run.app').ok;
+  const localhostBlocked = !validateProductionApiBaseUrl('https://localhost:3000').ok;
+  const loopbackBlocked = !validateProductionApiBaseUrl('https://127.0.0.1:8080').ok;
+  const webSameOrigin = resolveApiUrl('/api/advisor/chat', {
+    overrideBaseUrl: '',
+    overrideIsNative: false,
+  });
+  const nativeResolved = resolveApiUrl('/api/advisor/analyze', {
+    overrideBaseUrl: 'https://lifora-prod.asia-east1.run.app/',
+    overrideIsNative: true,
+  });
+  let nativeMissingBlocked = false;
+  try {
+    resolveApiUrl('/api/advisor/chat', { overrideBaseUrl: '', overrideIsNative: true });
+  } catch {
+    nativeMissingBlocked = true;
+  }
+  push(
+    'DEPLOY-CFG-01',
+    'Validasi VITE_API_BASE_URL produksi (wajib HTTPS Cloud Run, blokir localhost/HTTP, wajib ada di Android native)',
+    prodValid.ok &&
+      prodValid.origin === 'https://lifora-prod.asia-east1.run.app' &&
+      httpBlocked &&
+      localhostBlocked &&
+      loopbackBlocked &&
+      webSameOrigin === '/api/advisor/chat' &&
+      nativeResolved === 'https://lifora-prod.asia-east1.run.app/api/advisor/analyze' &&
+      nativeMissingBlocked,
+    `WebSameOrigin=${webSameOrigin}, NativeResolved=${nativeResolved}, HttpBlocked=${httpBlocked}, LocalhostBlocked=${localhostBlocked}, NativeMissingBlocked=${nativeMissingBlocked}`
   );
 
   return results;

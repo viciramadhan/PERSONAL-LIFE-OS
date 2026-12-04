@@ -1,9 +1,14 @@
+FROM oven/bun:1-slim AS bun-bin
+
 FROM node:22-slim
 
 WORKDIR /app
 
-COPY package.json package-lock.json* bun.lock* ./
-RUN npm install --no-audit --no-fund
+# Copy Bun binary so container build installs strictly from bun.lock without npm ERESOLVE peer conflicts
+COPY --from=bun-bin /usr/local/bin/bun /usr/local/bin/bun
+
+COPY package.json bun.lock ./
+RUN bun install --frozen-lockfile
 
 COPY . .
 

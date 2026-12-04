@@ -5,12 +5,17 @@ set -euo pipefail
 # LIFORA — Production Deployment Script for Google Cloud Run
 # Jalankan di Google Cloud Shell (https://shell.cloud.google.com) atau terminal
 # lokal yang sudah login `gcloud auth login` dengan akun pemilik proyek GCP.
+#
+# Opsional:
+#   export CLOUD_RUN_SERVICE_ACCOUNT="sa-lifora@rapid-glazing-plvvl.iam.gserviceaccount.com"
+#   (jika ingin menggunakan custom runtime service account selain default)
 # ==============================================================================
 
 PROJECT_ID="${PROJECT_ID:-rapid-glazing-plvvl}"
 SERVICE_NAME="${SERVICE_NAME:-lifora-prod}"
 REGION="${REGION:-asia-east1}"
 SECRET_NAME="${SECRET_NAME:-GEMINI_API_KEY}"
+CLOUD_RUN_SERVICE_ACCOUNT="${CLOUD_RUN_SERVICE_ACCOUNT:-}"
 
 echo "==> [1/7] Memverifikasi proyek Google Cloud: ${PROJECT_ID}"
 gcloud config set project "${PROJECT_ID}"
@@ -29,7 +34,7 @@ gcloud services enable \
   secretmanager.googleapis.com \
   --project="${PROJECT_ID}"
 
-echo "==> [3/7] Memastikan secret ${SECRET_NAME} tersedia di Google Secret Manager"
+echo "==> [3/7] Memastikan secret ${SECRET_NAME} tersedia & menentukan runtime service account Cloud Run"
 if ! gcloud secrets describe "${SECRET_NAME}" --project="${PROJECT_ID}" >/dev/null 2>&1; then
   if [[ -z "${GEMINI_API_KEY:-}" ]]; then
     echo "ERROR: Secret '${SECRET_NAME}' belum ada di Secret Manager dan variabel GEMINI_API_KEY belum diisi."
@@ -45,28 +50,64 @@ else
   echo "    Secret ${SECRET_NAME} sudah ada di Secret Manager."
 fi
 
-# Berikan izin secretAccessor ke default Cloud Run runtime service account
-RUNTIME_SA="${PROJECT_NUMBER}-compute@developer.gserviceaccount.com"
+# Tentukan runtime service account yang sebenarnya (prioritas: override env -> SA layanan Cloud Run eksisting -> default compute SA)
+EXISTING_SA="$(gcloud run services describe "${SERVICE_NAME}" \
+  --region "${REGION}" \
+  --project "${PROJECT_ID}" \
+  --format='value(spec.template.spec.serviceAccountName)' 2>/dev/null || true)"
+
+if [[ -n "${CLOUD_RUN_SERVICE_ACCOUNT}" ]]; then
+  RUNTIME_SA="${CLOUD_RUN_SERVICE_ACCOUNT}"
+  echo "    Menggunakan runtime service account dari CLOUD_RUN_SERVICE_ACCOUNT: ${RUNTIME_SA}"
+elif [[ -n "${EXISTING_SA}" ]]; then
+  RUNTIME_SA="${EXISTING_SA}"
+  echo "    Menggunakan runtime service account eksisting dari layanan '${SERVICE_NAME}': ${RUNTIME_SA}"
+else
+  RUNTIME_SA="${PROJECT_NUMBER}-compute@developer.gserviceaccount.com"
+  echo "    Layanan belum ada & CLOUD_RUN_SERVICE_ACCOUNT kosong; menggunakan default compute SA: ${RUNTIME_SA}"
+fi
+
 gcloud secrets add-iam-policy-binding "${SECRET_NAME}" \
   --member="serviceAccount:${RUNTIME_SA}" \
   --role="roles/secretmanager.secretAccessor" \
   --project="${PROJECT_ID}" >/dev/null
+echo "    Izin roles/secretmanager.secretAccessor diberikan ke: ${RUNTIME_SA}"
 
 echo "==> [4/7] Men-deploy layanan Cloud Run '${SERVICE_NAME}' di region '${REGION}' dari Dockerfile"
-gcloud run deploy "${SERVICE_NAME}" \
-  --source . \
+DEPLOY_ARGS=(
+  run deploy "${SERVICE_NAME}"
+  --source .
+  --region "${REGION}"
+  --platform managed
+  --allow-unauthenticated
+  --port 8080
+  --set-env-vars "^@^NODE_ENV=production@ALLOWED_ORIGINS=https://localhost,capacitor://localhost"
+  --set-secrets "GEMINI_API_KEY=${SECRET_NAME}:latest"
+  --project "${PROJECT_ID}"
+)
+if [[ -n "${CLOUD_RUN_SERVICE_ACCOUNT}" ]]; then
+  DEPLOY_ARGS+=(--service-account "${CLOUD_RUN_SERVICE_ACCOUNT}")
+fi
+gcloud "${DEPLOY_ARGS[@]}"
+
+# Pastikan service account aktual pada revisi yang baru ter-deploy juga memiliki izin Secret Manager
+DEPLOYED_SA="$(gcloud run services describe "${SERVICE_NAME}" \
   --region "${REGION}" \
-  --platform managed \
-  --allow-unauthenticated \
-  --port 8080 \
-  --set-env-vars "NODE_ENV=production,ALLOWED_ORIGINS=https://localhost,capacitor://localhost" \
-  --set-secrets "GEMINI_API_KEY=${SECRET_NAME}:latest" \
-  --project="${PROJECT_ID}"
+  --project "${PROJECT_ID}" \
+  --format='value(spec.template.spec.serviceAccountName)' 2>/dev/null || true)"
+if [[ -n "${DEPLOYED_SA}" && "${DEPLOYED_SA}" != "${RUNTIME_SA}" ]]; then
+  echo "    Terdeteksi runtime SA aktual berbeda (${DEPLOYED_SA}); menambahkan izin Secret Manager..."
+  gcloud secrets add-iam-policy-binding "${SECRET_NAME}" \
+    --member="serviceAccount:${DEPLOYED_SA}" \
+    --role="roles/secretmanager.secretAccessor" \
+    --project="${PROJECT_ID}" >/dev/null
+  RUNTIME_SA="${DEPLOYED_SA}"
+fi
 
 echo "==> [5/7] Mengambil URL HTTPS resmi dari Cloud Run"
 SERVICE_URL="$(gcloud run services describe "${SERVICE_NAME}" \
   --region "${REGION}" \
-  --project="${PROJECT_ID}" \
+  --project "${PROJECT_ID}" \
   --format='value(status.url)')"
 
 if [[ -z "${SERVICE_URL}" || "${SERVICE_URL}" != https://* ]]; then
@@ -79,7 +120,7 @@ echo "    URL HTTPS Resmi: ${SERVICE_URL}"
 echo "==> [6/7] Mengonfigurasi APP_URL dan ALLOWED_ORIGINS dengan URL resmi + origin Android"
 gcloud run services update "${SERVICE_NAME}" \
   --region "${REGION}" \
-  --project="${PROJECT_ID}" \
+  --project "${PROJECT_ID}" \
   --update-env-vars "^@^APP_URL=${SERVICE_URL}@ALLOWED_ORIGINS=${SERVICE_URL},https://localhost,capacitor://localhost"
 
 echo "==> [7/7] Menjalankan verifikasi endpoint produksi"
@@ -123,6 +164,7 @@ echo "DEPLOYMENT & VERIFIKASI SELESAI"
 echo "Project ID        : ${PROJECT_ID}"
 echo "Service Name      : ${SERVICE_NAME}"
 echo "Region            : ${REGION}"
+echo "Runtime SA        : ${RUNTIME_SA}"
 echo "Official URL      : ${SERVICE_URL}"
 echo "VITE_API_BASE_URL : ${SERVICE_URL}"
 echo "ALLOWED_ORIGINS   : ${SERVICE_URL},https://localhost,capacitor://localhost"

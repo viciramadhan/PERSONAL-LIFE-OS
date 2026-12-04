@@ -265,6 +265,52 @@ async function runAuthAndAndroidSecurityTests(): Promise<AuditTestResult[]> {
     `Package=${capCfg.appId}, TargetSDK=36, Permissions=${perms.join(', ')}, HTTPSOnly=true, AllowBackup=false`
   );
 
+  // ANDROID-RES-01: Verify zero duplicate Android resources across values/, drawable/, mipmap/, xml/
+  const resRoot = path.join(root, 'android/app/src/main/res');
+  const walkRes = (dir: string): string[] => {
+    const out: string[] = [];
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) out.push(...walkRes(full));
+      else out.push(full);
+    }
+    return out;
+  };
+  const resFiles = walkRes(resRoot);
+  const valueKeys = new Map<string, string[]>();
+  const fileKeys = new Map<string, string[]>();
+  for (const full of resFiles) {
+    const rel = path.relative(resRoot, full);
+    const folder = rel.split(path.sep)[0];
+    if (folder.startsWith('values') && full.endsWith('.xml')) {
+      const xml = fs.readFileSync(full, 'utf8');
+      for (const m of xml.matchAll(
+        /<(color|string|style|dimen|bool|integer|array|attr)\s+name="([^"]+)"/g
+      )) {
+        const key = `${folder}/${m[1]}/${m[2]}`;
+        valueKeys.set(key, [...(valueKeys.get(key) || []), rel]);
+      }
+    } else if (!folder.startsWith('values')) {
+      const base = path.basename(full, path.extname(full));
+      const key = `${folder}/${base}`;
+      fileKeys.set(key, [...(fileKeys.get(key) || []), rel]);
+    }
+  }
+  const duplicateValues = [...valueKeys.entries()].filter(([, locs]) => locs.length > 1);
+  const duplicateFiles = [...fileKeys.entries()].filter(([, locs]) => locs.length > 1);
+  const colorsXml = fs.readFileSync(path.join(resRoot, 'values/colors.xml'), 'utf8');
+  const hasRequiredColors =
+    colorsXml.includes('name="colorPrimary"') &&
+    colorsXml.includes('name="colorPrimaryDark"') &&
+    colorsXml.includes('name="colorAccent"') &&
+    colorsXml.includes('name="ic_launcher_background"');
+  push(
+    'ANDROID-RES-01',
+    'Tidak ada duplikasi resource Android (values, drawable, mipmap, xml) & warna tema LIFORA lengkap',
+    duplicateValues.length === 0 && duplicateFiles.length === 0 && hasRequiredColors,
+    `DuplicateValues=${duplicateValues.length}, DuplicateFiles=${duplicateFiles.length}, RequiredColors=${hasRequiredColors}`
+  );
+
   // DEPLOY-CFG-01: Production HTTPS API URL resolution & developer localhost blocking
   const prodValid = validateProductionApiBaseUrl('https://lifora-prod.asia-east1.run.app/');
   const httpBlocked = !validateProductionApiBaseUrl('http://lifora-prod.asia-east1.run.app').ok;

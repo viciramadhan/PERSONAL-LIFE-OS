@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   CalendarCheck,
@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import { LifeOSProvider, useLifeOS } from './context/LifeOSContext';
 import { HomeView } from './views/HomeView';
+import { AuthGateView } from './components/AuthGateView';
 import { QuickInputSheet } from './components/QuickInputSheet';
 import { LiforaLogo } from './components/LiforaLogo';
 import { formatPeriodLabel } from './components/UXHelpers';
@@ -24,6 +25,12 @@ import {
   OfflineIndicator,
   PWAInstallButton,
 } from './components/SystemShellControls';
+import { resolveSafeRedirectTab } from './engines/authPolicy';
+import {
+  hideNativeSplash,
+  registerNativeLifecycleHandlers,
+  syncNativeStatusBar,
+} from './native/capacitorBridge';
 import type { AppTab, QuickInputMode } from './types/navigation';
 
 // Route-level code splitting for faster initial Android load
@@ -91,7 +98,22 @@ const ViewLoadingFallback: React.FC = () => (
   </div>
 );
 
-const LiforaShell: React.FC = () => {
+const AuthLoadingScreen: React.FC = () => (
+  <div className="min-h-screen bg-slate-50 dark:bg-[#0B1120] text-slate-900 dark:text-slate-100 flex flex-col items-center justify-center gap-3 p-6 text-center">
+    <LiforaLogo size="lg" />
+    <div className="space-y-1">
+      <p className="font-display text-base font-bold tracking-[0.1em] text-slate-900 dark:text-white">
+        LIFORA
+      </p>
+      <p className="text-xs text-slate-500 dark:text-slate-400">
+        Memeriksa sesi autentikasi Anda...
+      </p>
+    </div>
+    <Loader2 className="w-4 h-4 animate-spin text-teal-600 dark:text-teal-400 mt-1" />
+  </div>
+);
+
+const LiforaShell: React.FC<{ initialTab: AppTab }> = ({ initialTab }) => {
   const {
     state,
     authUser,
@@ -106,12 +128,47 @@ const LiforaShell: React.FC = () => {
     toggleTheme,
   } = useLifeOS();
 
-  const [activeTab, setActiveTab] = useState<AppTab>('beranda');
-  const [previousTab, setPreviousTab] = useState<Exclude<AppTab, 'pengaturan'>>('beranda');
+  const [activeTab, setActiveTab] = useState<AppTab>(initialTab);
+  const [previousTab, setPreviousTab] = useState<Exclude<AppTab, 'pengaturan'>>(
+    initialTab === 'pengaturan' ? 'beranda' : initialTab
+  );
   const [subTab, setSubTab] = useState<string | undefined>(undefined);
   const [quickInputOpen, setQuickInputOpen] = useState(false);
   const [quickInputMode, setQuickInputMode] = useState<QuickInputMode>('activity');
   const [showOnboarding, setShowOnboarding] = useState<boolean>(readInitialOnboarding);
+
+  const activeTabRef = useRef(activeTab);
+  activeTabRef.current = activeTab;
+  const previousTabRef = useRef(previousTab);
+  previousTabRef.current = previousTab;
+  const quickInputOpenRef = useRef(quickInputOpen);
+  quickInputOpenRef.current = quickInputOpen;
+
+  // Sync native Android StatusBar color whenever theme changes
+  useEffect(() => {
+    syncNativeStatusBar(state.profile.theme);
+  }, [state.profile.theme]);
+
+  // Register Android hardware back button & native keyboard/network lifecycle
+  useEffect(() => {
+    return registerNativeLifecycleHandlers({
+      onBackButton: () => {
+        if (quickInputOpenRef.current) {
+          setQuickInputOpen(false);
+          return true;
+        }
+        if (activeTabRef.current === 'pengaturan') {
+          setActiveTab(previousTabRef.current);
+          return true;
+        }
+        if (activeTabRef.current !== 'beranda') {
+          setActiveTab('beranda');
+          return true;
+        }
+        return false;
+      },
+    });
+  }, []);
 
   const handleNavigate = (tab: AppTab, targetSubTab?: string) => {
     if (tab === 'pengaturan' && activeTab !== 'pengaturan') {
@@ -222,13 +279,11 @@ const LiforaShell: React.FC = () => {
                 {state.profile.displayName}
               </p>
               <p className="text-[11px] text-slate-500 truncate">
-                {authUser
-                  ? syncStatus === 'error'
-                    ? 'Sinkronisasi perlu dicoba ulang'
-                    : pendingSync
-                      ? 'Menunggu sinkronisasi cloud'
-                      : 'Cloud Sync Aktif'
-                  : 'Profil & Pengaturan'}
+                {syncStatus === 'error'
+                  ? 'Sinkronisasi perlu dicoba ulang'
+                  : pendingSync
+                    ? 'Menunggu sinkronisasi cloud'
+                    : 'Cloud Sync Aktif'}
               </p>
             </div>
           </button>
@@ -237,78 +292,79 @@ const LiforaShell: React.FC = () => {
 
       {/* Main Content Area */}
       <div className="flex-1 lg:pl-64 flex flex-col min-w-0">
-        {/* Compact Sticky Top Bar (<= 56px to respect <= 15% mobile sticky cap with bottom nav) */}
-        <header className="sticky top-0 z-30 h-14 border-b border-slate-200/80 dark:border-slate-800/80 bg-white/95 dark:bg-[#0B1120]/95 backdrop-blur-md px-3 sm:px-6 lg:px-8 flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2 min-w-0">
-            <span className="lg:hidden inline-flex items-center gap-2">
-              <LiforaLogo size="sm" />
-              <span className="font-display text-xs sm:text-sm font-bold tracking-[0.06em] text-slate-900 dark:text-white whitespace-nowrap">
-                LIFORA
+        {/* Compact Sticky Top Bar with Safe Area Inset */}
+        <header className="sticky top-0 z-30 pt-safe border-b border-slate-200/80 dark:border-slate-800/80 bg-white/95 dark:bg-[#0B1120]/95 backdrop-blur-md">
+          <div className="h-14 px-3 sm:px-6 lg:px-8 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="lg:hidden inline-flex items-center gap-2">
+                <LiforaLogo size="sm" />
+                <span className="font-display text-xs sm:text-sm font-bold tracking-[0.06em] text-slate-900 dark:text-white whitespace-nowrap">
+                  LIFORA
+                </span>
               </span>
-            </span>
-            <span className="hidden lg:inline text-xs text-slate-500 dark:text-slate-400 truncate">
-              LIFORA — Live Better. Stay Balanced. Build Your Future.
-            </span>
-          </div>
-
-          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-            {/* Persistent Quick Input CTA */}
-            <button
-              type="button"
-              onClick={() => handleOpenQuickInput('activity')}
-              className="min-h-[40px] px-3 sm:px-3.5 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer"
-            >
-              <Plus className="w-3.5 h-3.5 shrink-0" />
-              <span className="sm:hidden">Catat</span>
-              <span className="hidden sm:inline">Catat Aktivitas</span>
-            </button>
-
-            <select
-              aria-label="Pilih Bulan"
-              value={state.activePeriod}
-              onChange={(e) => setActivePeriod(e.target.value)}
-              className="min-h-[40px] max-w-[116px] sm:max-w-none rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 px-2 sm:px-2.5 text-xs text-slate-800 dark:text-slate-200 cursor-pointer"
-            >
-              {PERIOD_OPTIONS.map((p) => (
-                <option key={p} value={p}>
-                  {formatPeriodLabel(p)}
-                </option>
-              ))}
-            </select>
-
-            <div className="hidden md:block">
-              <PWAInstallButton compact />
+              <span className="hidden lg:inline text-xs text-slate-500 dark:text-slate-400 truncate">
+                LIFORA — Live Better. Stay Balanced. Build Your Future.
+              </span>
             </div>
 
-            <button
-              type="button"
-              onClick={toggleTheme}
-              aria-label="Ganti tema gelap atau terang"
-              className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-            >
-              {state.profile.theme === 'dark' ? (
-                <Sun className="w-4 h-4" />
-              ) : (
-                <Moon className="w-4 h-4" />
-              )}
-            </button>
+            <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => handleOpenQuickInput('activity')}
+                className="min-h-[40px] px-3 sm:px-3.5 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5 shrink-0" />
+                <span className="sm:hidden">Catat</span>
+                <span className="hidden sm:inline">Catat Aktivitas</span>
+              </button>
 
-            <button
-              type="button"
-              onClick={() => handleNavigate('pengaturan')}
-              aria-label="Profil dan Pengaturan"
-              className={`lg:hidden min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl border cursor-pointer ${
-                activeTab === 'pengaturan'
-                  ? 'border-teal-500 text-teal-600 dark:text-teal-400 bg-teal-500/10'
-                  : 'border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300'
-              }`}
-            >
-              <Settings className="w-4 h-4" />
-            </button>
+              <select
+                aria-label="Pilih Bulan"
+                value={state.activePeriod}
+                onChange={(e) => setActivePeriod(e.target.value)}
+                className="min-h-[40px] max-w-[116px] sm:max-w-none rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 px-2 sm:px-2.5 text-xs text-slate-800 dark:text-slate-200 cursor-pointer"
+              >
+                {PERIOD_OPTIONS.map((p) => (
+                  <option key={p} value={p}>
+                    {formatPeriodLabel(p)}
+                  </option>
+                ))}
+              </select>
+
+              <div className="hidden md:block">
+                <PWAInstallButton compact />
+              </div>
+
+              <button
+                type="button"
+                onClick={toggleTheme}
+                aria-label="Ganti tema gelap atau terang"
+                className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+              >
+                {state.profile.theme === 'dark' ? (
+                  <Sun className="w-4 h-4" />
+                ) : (
+                  <Moon className="w-4 h-4" />
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => handleNavigate('pengaturan')}
+                aria-label="Profil dan Pengaturan"
+                className={`lg:hidden min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl border cursor-pointer ${
+                  activeTab === 'pengaturan'
+                    ? 'border-teal-500 text-teal-600 dark:text-teal-400 bg-teal-500/10'
+                    : 'border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300'
+                }`}
+              >
+                <Settings className="w-4 h-4" />
+              </button>
+            </div>
           </div>
         </header>
 
-        {/* Visible Sync Failure / Pending Notice (never fails silently) */}
+        {/* Visible Sync Failure / Pending Notice */}
         {authUser && (syncStatus === 'error' || (pendingSync && syncStatus !== 'syncing')) && (
           <div
             role="status"
@@ -373,7 +429,7 @@ const LiforaShell: React.FC = () => {
         </main>
       </div>
 
-      {/* Mobile Fixed Bottom Navigation — 5 Thumb-Friendly Items (>= 48px target height) */}
+      {/* Mobile Fixed Bottom Navigation — 5 Thumb-Friendly Items */}
       <nav
         aria-label="Navigasi Utama"
         className="lg:hidden fixed bottom-0 left-0 right-0 z-40 border-t border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-[#0E1629]/95 backdrop-blur-md pb-safe"
@@ -409,7 +465,7 @@ const LiforaShell: React.FC = () => {
         </div>
       </nav>
 
-      {/* Sub-30-Second Quick Input Sheet (Activity & Finance) */}
+      {/* Sub-30-Second Quick Input Sheet */}
       <QuickInputSheet
         open={quickInputOpen}
         initialMode={quickInputMode}
@@ -450,11 +506,70 @@ const LiforaShell: React.FC = () => {
   );
 };
 
+/**
+ * Strict Application-Level Authentication Guard.
+ * Blocks all private screens & personal data until Firebase Auth confirms a signed-in user
+ * with a verified email address. Preserves safe deep-link targets across login.
+ */
+const LiforaAuthGuard: React.FC = () => {
+  const { authAccess, authReady, toast, clearToast } = useLifeOS();
+  const [intendedTab] = useState<AppTab>(() =>
+    resolveSafeRedirectTab(window.location.pathname, window.location.search)
+  );
+
+  useEffect(() => {
+    if (authReady) {
+      hideNativeSplash();
+    }
+  }, [authReady]);
+
+  if (authAccess === 'loading') {
+    return <AuthLoadingScreen />;
+  }
+
+  if (authAccess === 'unauthenticated' || authAccess === 'unverified_email') {
+    return (
+      <>
+        <AuthGateView />
+        {toast && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="fixed top-4 right-4 z-50 max-w-sm rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-lg px-4 py-3 flex items-start gap-3"
+          >
+            <p
+              className={`text-xs font-medium leading-relaxed ${
+                toast.type === 'error'
+                  ? 'text-rose-600 dark:text-rose-400'
+                  : toast.type === 'success'
+                    ? 'text-teal-700 dark:text-teal-300'
+                    : 'text-slate-700 dark:text-slate-200'
+              }`}
+            >
+              {toast.message}
+            </p>
+            <button
+              type="button"
+              onClick={clearToast}
+              aria-label="Tutup notifikasi"
+              className="text-slate-400 hover:text-slate-600 cursor-pointer shrink-0 p-1"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+      </>
+    );
+  }
+
+  return <LiforaShell initialTab={intendedTab} />;
+};
+
 export default function App() {
   return (
     <AppErrorBoundary>
       <LifeOSProvider>
-        <LiforaShell />
+        <LiforaAuthGuard />
       </LifeOSProvider>
     </AppErrorBoundary>
   );

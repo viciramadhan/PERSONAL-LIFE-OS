@@ -13,6 +13,11 @@ import {
   validateChatRequest,
   verifyFirebaseBearerToken,
 } from './src/server/advisorSecurity';
+import {
+  renderAccountDeletionHtml,
+  renderPrivacyPolicyHtml,
+  renderTermsHtml,
+} from './src/server/legalPages';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -147,13 +152,34 @@ async function startServer() {
   const app = express();
   app.disable('x-powered-by');
 
-  // Baseline security headers (preserving iframe embedding for AI Studio preview)
+  // Strict Origin allowlist for native Capacitor Android WebView & configured production origins
+  const allowedOrigins = new Set<string>([
+    'https://localhost',
+    'capacitor://localhost',
+    ...(process.env.ALLOWED_ORIGINS || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter((s) => s.startsWith('https://')),
+  ]);
+
+  // Baseline security headers & strict CORS for API routes (never wildcard *)
   app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
     res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
     if (req.path.startsWith('/api/')) {
       res.setHeader('Cache-Control', 'no-store');
+      const origin = req.headers.origin;
+      if (origin && allowedOrigins.has(origin)) {
+        res.setHeader('Access-Control-Allow-Origin', origin);
+        res.setHeader('Vary', 'Origin');
+        res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+        res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
+      }
+      if (req.method === 'OPTIONS') {
+        res.status(204).end();
+        return;
+      }
     }
     next();
   });
@@ -171,6 +197,20 @@ async function startServer() {
       return;
     }
     next(err);
+  });
+
+  // Public HTTPS legal & Play Store compliance endpoints (accessible without login)
+  app.get('/privacy', (_req, res) => {
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.send(renderPrivacyPolicyHtml());
+  });
+  app.get('/terms', (_req, res) => {
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.send(renderTermsHtml());
+  });
+  app.get('/account-deletion', (_req, res) => {
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.send(renderAccountDeletionHtml());
   });
 
   app.get('/api/health', (_req, res) => {

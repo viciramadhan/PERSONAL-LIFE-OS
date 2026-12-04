@@ -1,4 +1,14 @@
+import fs from 'fs';
+import path from 'path';
 import { runComprehensiveAudit, type AuditTestResult } from '../src/engines/auditEngine';
+import {
+  evaluateAuthAccess,
+  mapFirebaseAuthError,
+  resolveSafeRedirectTab,
+  validateEmail,
+  validatePasswordStrength,
+  validateRegistrationInput,
+} from '../src/engines/authPolicy';
 import {
   AdvisorRateLimiter,
   validateAdvisorAnalyzeResponse,
@@ -8,7 +18,7 @@ import {
   verifyFirebaseBearerToken,
 } from '../src/server/advisorSecurity';
 
-async function runServerSecurityTests(): Promise<AuditTestResult[]> {
+async function runAuthAndAndroidSecurityTests(): Promise<AuditTestResult[]> {
   const results: AuditTestResult[] = [];
   const push = (id: string, name: string, passed: boolean, detail: string) => {
     results.push({
@@ -19,6 +29,84 @@ async function runServerSecurityTests(): Promise<AuditTestResult[]> {
       detail,
     });
   };
+
+  // AUTH-POLICY-01: Email, password policy, and registration input validation
+  const weakPwd = validatePasswordStrength('123456');
+  const strongPwd = validatePasswordStrength('Lifora2026!');
+  const badReg = validateRegistrationInput({
+    displayName: 'A',
+    email: 'bukan-email',
+    password: 'weak',
+    confirmPassword: 'different',
+    acceptedPolicies: false,
+  });
+  const goodReg = validateRegistrationInput({
+    displayName: 'Arif Pratama',
+    email: 'arif@example.com',
+    password: 'Lifora2026!',
+    confirmPassword: 'Lifora2026!',
+    acceptedPolicies: true,
+  });
+  push(
+    'AUTH-POLICY-01',
+    'Validasi format email, kekuatan password & formulir registrasi LIFORA',
+    !validateEmail('bad@') &&
+      validateEmail('arif@example.com') &&
+      !weakPwd.valid &&
+      strongPwd.valid &&
+      !badReg.valid &&
+      goodReg.valid,
+    `WeakPwdValid=${weakPwd.valid}, StrongPwd=${strongPwd.label}, GoodRegValid=${goodReg.valid}`
+  );
+
+  // AUTH-GUARD-01 (AUTH-10 & AUTH-11): Mandatory login & verified email guard
+  const loadingState = evaluateAuthAccess(null, false);
+  const unauthState = evaluateAuthAccess(null, true);
+  const unverifiedState = evaluateAuthAccess(
+    { uid: 'u-1', email: 'a@b.com', emailVerified: false },
+    true
+  );
+  const verifiedState = evaluateAuthAccess(
+    { uid: 'u-1', email: 'a@b.com', emailVerified: true },
+    true
+  );
+  push(
+    'AUTH-GUARD-01',
+    'Auth Guard menolak akses tanpa login (AUTH-10) & email belum terverifikasi (AUTH-11)',
+    loadingState === 'loading' &&
+      unauthState === 'unauthenticated' &&
+      unverifiedState === 'unverified_email' &&
+      verifiedState === 'authenticated',
+    `Loading=${loadingState}, Unauth=${unauthState}, Unverified=${unverifiedState}, Verified=${verifiedState}`
+  );
+
+  // AUTH-REDIRECT-01: Safe deep link restoration & open-redirect rejection
+  const safePath = resolveSafeRedirectTab('/keuangan');
+  const safeQuery = resolveSafeRedirectTab('/', '?tab=advisor');
+  const blockedExternal = resolveSafeRedirectTab('https://evil.example/steal');
+  const blockedJs = resolveSafeRedirectTab('javascript:alert(1)');
+  push(
+    'AUTH-REDIRECT-01',
+    'Deep-link guard mengembalikan tab aman & memblokir open redirect / javascript:',
+    safePath === 'keuangan' &&
+      safeQuery === 'advisor' &&
+      blockedExternal === 'beranda' &&
+      blockedJs === 'beranda',
+    `Path=/keuangan->${safePath}, Query=advisor->${safeQuery}, External->${blockedExternal}`
+  );
+
+  // AUTH-ERROR-01: Friendly Bahasa Indonesia Firebase Auth error mapping
+  const wrongPwdMsg = mapFirebaseAuthError({ code: 'auth/wrong-password' });
+  const dupEmailMsg = mapFirebaseAuthError({ code: 'auth/email-already-in-use' });
+  const notFoundMsg = mapFirebaseAuthError({ code: 'auth/user-not-found' });
+  push(
+    'AUTH-ERROR-01',
+    'Pemetaan error Firebase Auth menampilkan pesan aman Bahasa Indonesia tanpa bocoran internal',
+    wrongPwdMsg.includes('password') &&
+      dupEmailMsg.includes('sudah terdaftar') &&
+      notFoundMsg.includes('belum terdaftar'),
+    'Error codes auth/wrong-password, auth/email-already-in-use, dan auth/user-not-found dipetakan aman.'
+  );
 
   // API-AUTH-01: Missing and malformed Bearer tokens rejected with 401
   const missingAuth = await verifyFirebaseBearerToken(undefined);
@@ -138,6 +226,43 @@ async function runServerSecurityTests(): Promise<AuditTestResult[]> {
     `EmptyReplyRejected=${emptyReplyRejected}, EmptySummaryRejected=${emptySummaryRejected}, CleanItems=${cleanChatOut.structuredItems.length}`
   );
 
+  // ANDROID-CFG-01 (PLAY-03 & PLAY-07): Static audit of Android Gradle, Manifest, Network Security & Capacitor config
+  const root = process.cwd();
+  const capCfg = JSON.parse(fs.readFileSync(path.join(root, 'capacitor.config.json'), 'utf8'));
+  const varsGradle = fs.readFileSync(path.join(root, 'android/variables.gradle'), 'utf8');
+  const appGradle = fs.readFileSync(path.join(root, 'android/app/build.gradle'), 'utf8');
+  const manifest = fs.readFileSync(
+    path.join(root, 'android/app/src/main/AndroidManifest.xml'),
+    'utf8'
+  );
+  const netSec = fs.readFileSync(
+    path.join(root, 'android/app/src/main/res/xml/network_security_config.xml'),
+    'utf8'
+  );
+  const perms = [...manifest.matchAll(/uses-permission\s+android:name="([^"]+)"/g)].map(
+    (m) => m[1]
+  );
+  const onlyAllowedPerms =
+    perms.length === 2 &&
+    perms.includes('android.permission.INTERNET') &&
+    perms.includes('android.permission.ACCESS_NETWORK_STATE');
+
+  push(
+    'ANDROID-CFG-01',
+    'Konfigurasi Android Capacitor (com.lifora.app, targetSdk 36, HTTPS ketat, permission minimal)',
+    capCfg.appId === 'com.lifora.app' &&
+      capCfg.appName === 'LIFORA' &&
+      varsGradle.includes('targetSdkVersion = 36') &&
+      varsGradle.includes('compileSdkVersion = 36') &&
+      appGradle.includes('applicationId "com.lifora.app"') &&
+      manifest.includes('android:allowBackup="false"') &&
+      manifest.includes('android:usesCleartextTraffic="false"') &&
+      manifest.includes('android:windowSoftInputMode="adjustResize"') &&
+      netSec.includes('cleartextTrafficPermitted="false"') &&
+      onlyAllowedPerms,
+    `Package=${capCfg.appId}, TargetSDK=36, Permissions=${perms.join(', ')}, HTTPSOnly=true, AllowBackup=false`
+  );
+
   return results;
 }
 
@@ -146,14 +271,14 @@ async function main() {
     firebaseAuthenticated: false,
     geminiTestedOnline: false,
   });
-  const serverResults = await runServerSecurityTests();
-  const allResults = [...report.results, ...serverResults];
+  const extraResults = await runAuthAndAndroidSecurityTests();
+  const allResults = [...report.results, ...extraResults];
   const passCount = allResults.filter((r) => r.status === 'PASS').length;
   const failCount = allResults.filter((r) => r.status === 'FAIL').length;
   const notTestedCount = allResults.filter((r) => r.status === 'NOT TESTED').length;
 
   console.log('==============================================================');
-  console.log('  LIFORA — COMPREHENSIVE AUDIT, SECURITY & 12-MONTH SIMULATION');
+  console.log('  LIFORA — COMPREHENSIVE AUDIT, AUTH, ANDROID & SECURITY SUITE');
   console.log('==============================================================');
   console.log(`Executed At : ${report.executedAt}`);
   console.log(

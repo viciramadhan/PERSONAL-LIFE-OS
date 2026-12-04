@@ -281,7 +281,7 @@ export const AIAdvisorView: React.FC = () => {
           </div>
           <button
             type="button"
-            onClick={handleGoogleSignIn}
+            onClick={() => handleGoogleSignIn()}
             className="min-h-[44px] px-4 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs font-semibold inline-flex items-center justify-center gap-2 shrink-0 cursor-pointer"
           >
             <LogIn className="w-4 h-4" />

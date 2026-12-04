@@ -10,11 +10,20 @@ import React, {
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import {
   auth,
+  deleteCurrentFirebaseUser,
+  reauthenticateCurrentUser,
+  refreshCurrentUserSession,
+  registerWithEmailPassword,
+  resendCurrentUserVerification,
+  sendPasswordReset,
+  signInWithEmailPassword,
   signInWithGoogle,
   signOutUser,
   testFirestoreConnection,
 } from '../firebase/client';
 import {
+  clearUserLocalCache,
+  deleteAllUserDataFromFirestore,
   deleteSingleDocFromFirestore,
   getPendingSyncFlag,
   loadLocalState,
@@ -25,6 +34,12 @@ import {
   syncFullStateToFirestore,
   syncSnapshotCorrectionAtomic,
 } from '../firebase/repository';
+import {
+  evaluateAuthAccess,
+  mapFirebaseAuthError,
+  resolveApiUrl,
+  type AuthAccessState,
+} from '../engines/authPolicy';
 import {
   createDefaultKpisForPeriod,
   createEmptyWorkspaceState,
@@ -75,6 +90,7 @@ interface LifeOSContextValue {
   state: LifeOSState;
   authUser: User | null;
   authReady: boolean;
+  authAccess: AuthAccessState;
   syncStatus: 'local' | 'syncing' | 'synced' | 'offline' | 'error';
   pendingSync: boolean;
   syncError: string | null;
@@ -90,8 +106,24 @@ interface LifeOSContextValue {
   showToast: (type: ToastNotice['type'], message: string) => void;
 
   // Auth & Workspace
-  handleGoogleSignIn: () => Promise<void>;
+  handleEmailSignIn: (
+    email: string,
+    password: string,
+    rememberSession: boolean
+  ) => Promise<{ ok: boolean; error?: string }>;
+  handleEmailRegister: (
+    displayName: string,
+    email: string,
+    password: string
+  ) => Promise<{ ok: boolean; error?: string }>;
+  handleGoogleSignIn: (rememberSession?: boolean) => Promise<{ ok: boolean; error?: string }>;
+  handlePasswordReset: (email: string) => Promise<{ ok: boolean; error?: string }>;
+  handleResendVerification: () => Promise<{ ok: boolean; error?: string }>;
+  handleRefreshVerification: () => Promise<{ ok: boolean; error?: string }>;
   handleSignOut: () => Promise<void>;
+  handleDeleteAccount: (
+    password?: string
+  ) => Promise<{ ok: boolean; deletedDocuments?: number; error?: string }>;
   syncNow: () => Promise<void>;
   setActivePeriod: (period: string) => void;
   toggleTheme: () => void;
@@ -153,18 +185,36 @@ interface LifeOSContextValue {
 const LifeOSContext = createContext<LifeOSContextValue | null>(null);
 
 export const LifeOSProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [state, setState] = useState<LifeOSState>(() => loadLocalState());
+  // Never preload another user's private local data before Firebase verifies the active session
+  const [state, setState] = useState<LifeOSState>(() =>
+    createEmptyWorkspaceState('signed-out', 'Pengguna LIFORA')
+  );
   const stateRef = useRef<LifeOSState>(state);
   stateRef.current = state;
 
+  const sessionEpochRef = useRef(0);
+  const activeUidRef = useRef<string | null>(null);
+
   const [authUser, setAuthUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
+  const [authRefreshTick, setAuthRefreshTick] = useState(0);
   const [syncStatus, setSyncStatus] = useState<LifeOSContextValue['syncStatus']>('local');
   const [pendingSync, setPendingSync] = useState(false);
   const [syncError, setSyncError] = useState<string | null>(null);
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
   const [geminiVerified, setGeminiVerified] = useState(false);
   const [toast, setToast] = useState<ToastNotice | null>(null);
+
+  const authAccess = useMemo<AuthAccessState>(
+    () =>
+      evaluateAuthAccess(
+        authUser
+          ? { uid: authUser.uid, email: authUser.email, emailVerified: authUser.emailVerified }
+          : null,
+        authReady
+      ),
+    [authReady, authUser, authRefreshTick]
+  );
 
   const showToast = useCallback((type: ToastNotice['type'], message: string) => {
     setToast({ id: String(Date.now()), type, message });
@@ -188,108 +238,166 @@ export const LifeOSProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     }
   }, [state.profile.theme]);
 
-  // Persist local cache on every state update (per-user isolated, offline-first)
+  // Persist local cache strictly when an authenticated & email-verified user is active
   useEffect(() => {
-    saveLocalState(state, authUser?.uid);
-  }, [authUser?.uid, state]);
+    if (authAccess !== 'authenticated' || !authUser?.uid) return;
+    if (state.profile.userId !== authUser.uid) return;
+    saveLocalState(state, authUser.uid);
+  }, [authAccess, authUser?.uid, state]);
 
-  // Startup connection validation & Firebase Auth listener with conflict-safe reconciliation
+  const hydrateAuthenticatedUser = useCallback(async (user: User, epoch: number) => {
+    const localForUser = loadLocalState(user.uid);
+    const hadPending = getPendingSyncFlag(user.uid);
+    setSyncStatus('syncing');
+    setSyncError(null);
+
+    try {
+      const cloudState = await loadUserStateFromFirestore(
+        user.uid,
+        user.displayName || 'Pengguna LIFORA',
+        user.email || ''
+      );
+
+      if (sessionEpochRef.current !== epoch) return;
+
+      if (cloudState) {
+        const { merged, hasLocalNewer } = mergeLocalAndCloudState(
+          localForUser,
+          cloudState,
+          user.uid
+        );
+        setState(merged);
+        saveLocalState(merged, user.uid);
+
+        if (hasLocalNewer || hadPending) {
+          await syncFullStateToFirestore(merged, user.uid);
+          if (sessionEpochRef.current !== epoch) return;
+          setPendingSyncFlag(user.uid, false);
+        }
+        setPendingSync(false);
+        setLastSyncedAt(new Date().toISOString());
+        setSyncStatus('synced');
+      } else {
+        // First cloud login: migrate unclaimed local-user legacy data if present, else clean workspace
+        const isReusableLocal =
+          localForUser.profile.userId === 'local-user' || localForUser.profile.userId === user.uid;
+        const baseState = isReusableLocal
+          ? localForUser
+          : createEmptyWorkspaceState(
+              user.uid,
+              user.displayName || 'Pengguna LIFORA',
+              user.email || ''
+            );
+
+        const migrated: LifeOSState = {
+          ...baseState,
+          profile: {
+            ...baseState.profile,
+            userId: user.uid,
+            displayName: user.displayName || baseState.profile.displayName || 'Pengguna LIFORA',
+            email: user.email || baseState.profile.email,
+            updatedAt: new Date().toISOString(),
+          },
+        };
+        setState(migrated);
+        saveLocalState(migrated, user.uid);
+        await syncFullStateToFirestore(migrated, user.uid);
+        if (sessionEpochRef.current !== epoch) return;
+        setPendingSyncFlag(user.uid, false);
+        setPendingSync(false);
+        setLastSyncedAt(new Date().toISOString());
+        setSyncStatus('synced');
+      }
+    } catch (err) {
+      if (sessionEpochRef.current !== epoch) return;
+      console.error('Cloud load/sync error:', err);
+      const fallbackState =
+        localForUser.profile.userId === user.uid || localForUser.profile.userId === 'local-user'
+          ? {
+              ...localForUser,
+              profile: {
+                ...localForUser.profile,
+                userId: user.uid,
+                displayName: user.displayName || localForUser.profile.displayName || 'Pengguna LIFORA',
+                email: user.email || localForUser.profile.email,
+              },
+            }
+          : createEmptyWorkspaceState(
+              user.uid,
+              user.displayName || 'Pengguna LIFORA',
+              user.email || ''
+            );
+      setState(fallbackState);
+      setPendingSync(true);
+      setPendingSyncFlag(user.uid, true);
+      setSyncError('Tidak dapat terhubung ke cloud saat ini. Data tetap aman di perangkat Anda.');
+      setSyncStatus(navigator.onLine ? 'error' : 'offline');
+    }
+  }, []);
+
+  // Startup connection validation & Firebase Auth listener with strict verified-email gate
   useEffect(() => {
     testFirestoreConnection().then((res) => {
       if (res.offline) setSyncStatus('offline');
     });
 
     const unsub = onAuthStateChanged(auth, async (user) => {
+      const epoch = ++sessionEpochRef.current;
       setAuthUser(user);
       setAuthReady(true);
+
       if (!user) {
+        activeUidRef.current = null;
+        setState(createEmptyWorkspaceState('signed-out', 'Pengguna LIFORA'));
+        setSyncStatus('local');
+        setPendingSync(false);
+        setSyncError(null);
+        setLastSyncedAt(null);
+        setGeminiVerified(false);
+        return;
+      }
+
+      // Enforce verified email before loading any private Firestore or local user data
+      if (!user.emailVerified) {
+        activeUidRef.current = null;
+        setState(createEmptyWorkspaceState('signed-out', user.displayName || 'Pengguna LIFORA'));
         setSyncStatus('local');
         setPendingSync(false);
         setSyncError(null);
         return;
       }
 
-      const localForUser = loadLocalState(user.uid);
-      const hadPending = getPendingSyncFlag(user.uid);
-      setSyncStatus('syncing');
-      setSyncError(null);
-
-      try {
-        const cloudState = await loadUserStateFromFirestore(
-          user.uid,
-          user.displayName || 'Pengguna LIFORA',
-          user.email || ''
-        );
-
-        if (cloudState) {
-          const { merged, hasLocalNewer } = mergeLocalAndCloudState(
-            localForUser,
-            cloudState,
-            user.uid
-          );
-          setState(merged);
-          saveLocalState(merged, user.uid);
-
-          if (hasLocalNewer || hadPending) {
-            await syncFullStateToFirestore(merged, user.uid);
-            setPendingSyncFlag(user.uid, false);
-          }
-          setPendingSync(false);
-          setLastSyncedAt(new Date().toISOString());
-          setSyncStatus('synced');
-        } else {
-          // First cloud login: associate current local state with signed-in user and upload all collections
-          const migrated: LifeOSState = {
-            ...localForUser,
-            profile: {
-              ...localForUser.profile,
-              userId: user.uid,
-              displayName: user.displayName || localForUser.profile.displayName || 'Pengguna LIFORA',
-              email: user.email || localForUser.profile.email,
-              updatedAt: new Date().toISOString(),
-            },
-          };
-          setState(migrated);
-          saveLocalState(migrated, user.uid);
-          await syncFullStateToFirestore(migrated, user.uid);
-          setPendingSyncFlag(user.uid, false);
-          setPendingSync(false);
-          setLastSyncedAt(new Date().toISOString());
-          setSyncStatus('synced');
-        }
-      } catch (err) {
-        console.error('Cloud load/sync error:', err);
-        // Keep user's scoped local state accessible offline
-        if (localForUser.profile.userId === user.uid || localForUser.profile.userId === 'local-user') {
-          setState(localForUser);
-        }
-        setPendingSync(true);
-        setPendingSyncFlag(user.uid, true);
-        setSyncError('Tidak dapat terhubung ke cloud saat ini. Data tetap aman di perangkat Anda.');
-        setSyncStatus(navigator.onLine ? 'error' : 'offline');
-      }
+      activeUidRef.current = user.uid;
+      await hydrateAuthenticatedUser(user, epoch);
     });
 
     return () => unsub();
-  }, []);
+  }, [hydrateAuthenticatedUser]);
 
-  // Automatic reconnection sync when returning online
+  // Automatic reconnection sync when returning online (Web + Native Android)
   useEffect(() => {
     const handleOnline = async () => {
-      if (!authUser) return;
-      const shouldPush = pendingSync || getPendingSyncFlag(authUser.uid) || syncStatus === 'offline' || syncStatus === 'error';
+      if (authAccess !== 'authenticated' || !authUser) return;
+      const shouldPush =
+        pendingSync ||
+        getPendingSyncFlag(authUser.uid) ||
+        syncStatus === 'offline' ||
+        syncStatus === 'error';
       if (!shouldPush) return;
 
+      const epoch = sessionEpochRef.current;
       setSyncStatus('syncing');
       setSyncError(null);
       try {
         await syncFullStateToFirestore(stateRef.current, authUser.uid);
+        if (sessionEpochRef.current !== epoch) return;
         setPendingSync(false);
         setPendingSyncFlag(authUser.uid, false);
         setLastSyncedAt(new Date().toISOString());
         setSyncStatus('synced');
         showToast('success', 'Koneksi pulih. Perubahan lokal berhasil disinkronkan ke cloud LIFORA.');
       } catch {
+        if (sessionEpochRef.current !== epoch) return;
         setPendingSync(true);
         setPendingSyncFlag(authUser.uid, true);
         setSyncError('Sinkronisasi otomatis gagal. Ketuk Sinkronkan di Pengaturan untuk mencoba lagi.');
@@ -298,7 +406,7 @@ export const LifeOSProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     };
 
     const handleOffline = () => {
-      if (authUser) setSyncStatus('offline');
+      if (authAccess === 'authenticated' && authUser) setSyncStatus('offline');
     };
 
     window.addEventListener('online', handleOnline);
@@ -307,7 +415,7 @@ export const LifeOSProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
     };
-  }, [authUser, pendingSync, showToast, syncStatus]);
+  }, [authAccess, authUser, pendingSync, showToast, syncStatus]);
 
   const kpiEvaluation = useMemo(
     () => evaluateOverallLifeKpi(state.divisions, state.kpis, state.activePeriod, state.snapshots),
@@ -378,26 +486,169 @@ export const LifeOSProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     [authUser, markPendingOffline]
   );
 
-  const handleGoogleSignIn = useCallback(async () => {
+  const handleEmailSignIn = useCallback(
+    async (
+      email: string,
+      password: string,
+      rememberSession: boolean
+    ): Promise<{ ok: boolean; error?: string }> => {
+      try {
+        const cred = await signInWithEmailPassword(email, password, rememberSession);
+        if (!cred.user.emailVerified) {
+          showToast('info', 'Akun ditemukan. Verifikasi email Anda terlebih dahulu untuk melanjutkan.');
+        } else {
+          showToast('success', 'Selamat datang kembali di LIFORA.');
+        }
+        return { ok: true };
+      } catch (err) {
+        return { ok: false, error: mapFirebaseAuthError(err) };
+      }
+    },
+    [showToast]
+  );
+
+  const handleEmailRegister = useCallback(
+    async (
+      displayName: string,
+      email: string,
+      password: string
+    ): Promise<{ ok: boolean; error?: string }> => {
+      try {
+        await registerWithEmailPassword(displayName, email, password);
+        showToast(
+          'success',
+          'Akun LIFORA berhasil dibuat. Periksa kotak masuk Anda untuk tautan verifikasi email.'
+        );
+        return { ok: true };
+      } catch (err) {
+        return { ok: false, error: mapFirebaseAuthError(err) };
+      }
+    },
+    [showToast]
+  );
+
+  const handleGoogleSignIn = useCallback(
+    async (rememberSession = true): Promise<{ ok: boolean; error?: string }> => {
+      try {
+        const cred = await signInWithGoogle(rememberSession);
+        if (!cred.user.emailVerified) {
+          showToast(
+            'info',
+            'Email akun Google Anda belum terverifikasi. Ikuti petunjuk verifikasi untuk melanjutkan.'
+          );
+        } else {
+          showToast('success', 'Berhasil masuk ke LIFORA dengan akun Google.');
+        }
+        return { ok: true };
+      } catch (err) {
+        const error = mapFirebaseAuthError(err);
+        showToast('error', error);
+        return { ok: false, error };
+      }
+    },
+    [showToast]
+  );
+
+  const handlePasswordReset = useCallback(
+    async (email: string): Promise<{ ok: boolean; error?: string }> => {
+      try {
+        await sendPasswordReset(email);
+        return { ok: true };
+      } catch (err) {
+        return { ok: false, error: mapFirebaseAuthError(err) };
+      }
+    },
+    []
+  );
+
+  const handleResendVerification = useCallback(async (): Promise<{ ok: boolean; error?: string }> => {
     try {
-      await signInWithGoogle();
-      showToast('success', 'Berhasil masuk ke LIFORA dengan akun Google. Data sedang disinkronkan.');
+      await resendCurrentUserVerification();
+      return { ok: true };
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Gagal masuk ke Google.';
-      showToast('error', `Autentikasi gagal: ${msg}`);
+      return { ok: false, error: mapFirebaseAuthError(err) };
     }
-  }, [showToast]);
+  }, []);
+
+  const handleRefreshVerification = useCallback(async (): Promise<{ ok: boolean; error?: string }> => {
+    try {
+      const refreshed = await refreshCurrentUserSession();
+      setAuthRefreshTick((v) => v + 1);
+      if (refreshed && refreshed.emailVerified) {
+        const epoch = ++sessionEpochRef.current;
+        activeUidRef.current = refreshed.uid;
+        setAuthUser(refreshed);
+        await hydrateAuthenticatedUser(refreshed, epoch);
+        showToast('success', 'Email terverifikasi. Selamat datang di LIFORA.');
+        return { ok: true };
+      }
+      return {
+        ok: false,
+        error: 'Status verifikasi belum aktif. Pastikan Anda sudah membuka tautan di email Anda.',
+      };
+    } catch (err) {
+      return { ok: false, error: mapFirebaseAuthError(err) };
+    }
+  }, [hydrateAuthenticatedUser, showToast]);
 
   const handleSignOut = useCallback(async () => {
-    await signOutUser();
-    // Isolate local session cleanly on sign-out so previous account data is never exposed to next user
-    const cleanLocal = loadLocalState('local-user');
-    setState(cleanLocal.profile.userId === 'local-user' ? cleanLocal : createEmptyWorkspaceState());
-    setSyncStatus('local');
-    setPendingSync(false);
-    setSyncError(null);
-    showToast('info', 'Anda telah keluar dari akun Google. LIFORA tetap siap digunakan secara lokal.');
-  }, [showToast]);
+    const previousUid = authUser?.uid || activeUidRef.current || undefined;
+    sessionEpochRef.current += 1;
+    activeUidRef.current = null;
+    try {
+      await signOutUser();
+    } finally {
+      clearUserLocalCache(previousUid);
+      setState(createEmptyWorkspaceState('signed-out', 'Pengguna LIFORA'));
+      setSyncStatus('local');
+      setPendingSync(false);
+      setSyncError(null);
+      setLastSyncedAt(null);
+      setGeminiVerified(false);
+      showToast('info', 'Anda telah keluar dari LIFORA. Data sesi lokal akun telah dibersihkan.');
+    }
+  }, [authUser?.uid, showToast]);
+
+  const handleDeleteAccount = useCallback(
+    async (
+      password?: string
+    ): Promise<{ ok: boolean; deletedDocuments?: number; error?: string }> => {
+      if (!authUser) {
+        return { ok: false, error: 'Tidak ada sesi pengguna yang aktif.' };
+      }
+      const targetUid = authUser.uid;
+      try {
+        // 1. Re-authenticate first so deleteUser will never fail after deleting Firestore data
+        await reauthenticateCurrentUser(password);
+
+        // 2. Purge all user documents in Firestore (/users/{uid}/* and /users/{uid})
+        const { deletedDocuments } = await deleteAllUserDataFromFirestore(targetUid);
+
+        // 3. Delete Firebase Authentication account
+        await deleteCurrentFirebaseUser();
+
+        // 4. Clean memory & device local cache completely
+        sessionEpochRef.current += 1;
+        activeUidRef.current = null;
+        clearUserLocalCache(targetUid);
+        setState(createEmptyWorkspaceState('signed-out', 'Pengguna LIFORA'));
+        setSyncStatus('local');
+        setPendingSync(false);
+        setSyncError(null);
+        setLastSyncedAt(null);
+        setGeminiVerified(false);
+
+        showToast(
+          'info',
+          `Akun LIFORA dan ${deletedDocuments} catatan terkait telah dihapus secara permanen.`
+        );
+        return { ok: true, deletedDocuments };
+      } catch (err) {
+        return { ok: false, error: mapFirebaseAuthError(err) };
+      }
+    },
+    [authUser, showToast]
+  );
 
   const syncNow = useCallback(async () => {
     if (!authUser) {
@@ -1117,7 +1368,7 @@ export const LifeOSProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       }
 
       try {
-        const res = await fetch('/api/advisor/analyze', {
+        const res = await fetch(resolveApiUrl('/api/advisor/analyze'), {
           method: 'POST',
           headers: authHeaders.headers,
           body: JSON.stringify({
@@ -1196,7 +1447,7 @@ export const LifeOSProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       }));
 
       try {
-        const res = await fetch('/api/advisor/chat', {
+        const res = await fetch(resolveApiUrl('/api/advisor/chat'), {
           method: 'POST',
           headers: authHeaders.headers,
           body: JSON.stringify({
@@ -1275,6 +1526,7 @@ export const LifeOSProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     state,
     authUser,
     authReady,
+    authAccess,
     syncStatus,
     pendingSync,
     syncError,
@@ -1288,8 +1540,14 @@ export const LifeOSProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     toast,
     clearToast,
     showToast,
+    handleEmailSignIn,
+    handleEmailRegister,
     handleGoogleSignIn,
+    handlePasswordReset,
+    handleResendVerification,
+    handleRefreshVerification,
     handleSignOut,
+    handleDeleteAccount,
     syncNow,
     setActivePeriod,
     toggleTheme,

@@ -489,10 +489,11 @@ service cloud.firestore {
           && isValidId(incoming().lastAuditRecordId)
           && incoming().diff(existing()).affectedKeys().hasOnly(['overallKpiScore', 'lifeBalanceScore', 'netWorth', 'savingsRatio', 'totalIncome', 'totalExpenses', 'divisionScores', 'summaryNote', 'correctionCount', 'lastAuditRecordId', 'updatedAt'])
           && existsAfter(/databases/$(database)/documents/users/$(userId)/auditRecords/$(incoming().lastAuditRecordId));
-        allow delete: if false;
+        allow delete: if isOwner(userId) && isValidPeriod(snapshotId)
+          && !exists(/databases/$(database)/documents/users/$(userId));
       }
 
-      // Append-Only Audit Trail
+      // Append-Only Audit Trail (deletable strictly during verified full account deletion)
       match /auditRecords/{auditId} {
         allow get: if isOwner(userId) && isValidId(auditId);
         allow list: if isOwner(userId) && resource.data.userId == request.auth.uid;
@@ -500,7 +501,9 @@ service cloud.firestore {
           && isValidAuditRecord(incoming(), userId, auditId)
           && incoming().createdAt == request.time
           && exists(/databases/$(database)/documents/users/$(userId));
-        allow update, delete: if false;
+        allow update: if false;
+        allow delete: if isOwner(userId) && isValidId(auditId)
+          && !exists(/databases/$(database)/documents/users/$(userId));
       }
 
       match /aiRecommendations/{recId} {

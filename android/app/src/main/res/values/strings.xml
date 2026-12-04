@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">LIFORA</string>
+    <string name="title_activity_main">LIFORA</string>
+    <string name="package_name">com.lifora.app</string>
+    <string name="custom_url_scheme">com.lifora.app</string>
+</resources>

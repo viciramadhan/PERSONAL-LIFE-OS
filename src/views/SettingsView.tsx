@@ -1,11 +1,14 @@
 import React, { useEffect, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowLeft,
   BookOpen,
   CheckCircle2,
   Cloud,
   Database,
   Download,
+  FileText,
+  Loader2,
   LogIn,
   LogOut,
   Moon,
@@ -17,6 +20,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { useLifeOS } from '../context/LifeOSContext';
+import { getPrimaryAuthProvider } from '../firebase/client';
 import { runComprehensiveAudit, type FullAuditReport } from '../engines/auditEngine';
 import { formatIDR } from '../engines/financialEngine';
 import {
@@ -26,6 +30,7 @@ import {
 import { PWAInstallButton } from '../components/SystemShellControls';
 import { LiforaLogo } from '../components/LiforaLogo';
 import { ConfirmDialog } from '../components/UXHelpers';
+import { LegalModal, type LegalDocType } from '../components/LegalModal';
 
 interface SettingsViewProps {
   onBack: () => void;
@@ -51,6 +56,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack, onReplayOnbo
     geminiVerified,
     handleGoogleSignIn,
     handleSignOut,
+    handleDeleteAccount,
     syncNow,
     toggleTheme,
     updateProfile,
@@ -65,6 +71,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack, onReplayOnbo
   const [targetSavings, setTargetSavings] = useState(state.profile.targetSavingsRatio);
   const [confirmResetOpen, setConfirmResetOpen] = useState(false);
   const [showAuditDetails, setShowAuditDetails] = useState(false);
+
+  // Legal modal & permanent account deletion states
+  const [legalOpen, setLegalOpen] = useState(false);
+  const [legalDoc, setLegalDoc] = useState<LegalDocType>('privacy');
+  const [deleteModalOpen, setDeleteModalOpen] = useState(false);
+  const [deleteConfirmText, setDeleteConfirmText] = useState('');
+  const [deletePassword, setDeletePassword] = useState('');
+  const [deleteSubmitting, setDeleteSubmitting] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+
+  const authProvider = getPrimaryAuthProvider(authUser);
+  const isDevBuild = import.meta.env.DEV;
 
   // Keep form synchronized whenever profile updates from cloud sync or workspace reset
   useEffect(() => {
@@ -190,7 +208,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack, onReplayOnbo
             ) : (
               <button
                 type="button"
-                onClick={handleGoogleSignIn}
+                onClick={() => handleGoogleSignIn()}
                 className="min-h-[44px] inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs sm:text-sm font-medium cursor-pointer"
               >
                 <LogIn className="w-4 h-4" /> Masuk dengan Google
@@ -342,16 +360,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack, onReplayOnbo
             >
               <Download className="w-4 h-4" /> Unduh CSV
             </button>
-            <button
-              type="button"
-              onClick={loadSampleData}
-              className="min-h-[42px] inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
-            >
-              Muat Data Contoh
-            </button>
+            {isDevBuild && (
+              <button
+                type="button"
+                onClick={loadSampleData}
+                className="min-h-[42px] inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+              >
+                Muat Data Contoh (Dev)
+              </button>
+            )}
           </div>
 
-          <div className="pt-4 border-t border-slate-100 dark:border-slate-800">
+          <div className="pt-4 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
             <button
               type="button"
               onClick={() => setConfirmResetOpen(true)}
@@ -359,6 +379,28 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack, onReplayOnbo
             >
               <Trash2 className="w-4 h-4" /> Bersihkan Ruang Kerja Lokal ke Kosong
             </button>
+            <div className="flex items-center gap-3 text-xs">
+              <button
+                type="button"
+                onClick={() => {
+                  setLegalDoc('privacy');
+                  setLegalOpen(true);
+                }}
+                className="inline-flex items-center gap-1 text-teal-600 dark:text-teal-400 hover:underline cursor-pointer"
+              >
+                <FileText className="w-3.5 h-3.5" /> Kebijakan Privasi
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setLegalDoc('terms');
+                  setLegalOpen(true);
+                }}
+                className="text-teal-600 dark:text-teal-400 hover:underline cursor-pointer"
+              >
+                Syarat Penggunaan
+              </button>
+            </div>
           </div>
         </div>
       </div>
@@ -383,6 +425,36 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack, onReplayOnbo
           </div>
         </div>
       </section>
+
+      {/* Zona Berbahaya: Hapus Akun Permanen (Kepatuhan Google Play) */}
+      {authUser && (
+        <section className="rounded-2xl border border-rose-500/30 bg-rose-500/5 p-5 sm:p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="flex items-start gap-3">
+            <AlertTriangle className="w-5 h-5 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+            <div className="space-y-1">
+              <h2 className="text-base font-semibold text-rose-700 dark:text-rose-300">
+                Hapus Akun & Data Pribadi
+              </h2>
+              <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed max-w-2xl">
+                Menghapus akun akan menghapus permanen akun login LIFORA Anda, seluruh catatan pribadi di Cloud Firestore (aktivitas, keuangan, KPI, target, rekap bulanan, rekomendasi AI), serta cache lokal perangkat ini. Tindakan ini tidak dapat dibatalkan.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              setDeleteConfirmText('');
+              setDeletePassword('');
+              setDeleteError(null);
+              setDeleteModalOpen(true);
+            }}
+            className="min-h-[44px] px-4 py-2 rounded-xl border border-rose-500/40 bg-rose-600 hover:bg-rose-700 text-white text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-1.5 shrink-0 cursor-pointer"
+          >
+            <Trash2 className="w-4 h-4" />
+            Hapus Akun Permanen
+          </button>
+        </section>
+      )}
 
       {/* Pemeriksaan Kualitas Perhitungan & Simulasi 12 Bulan */}
       <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/75 p-5 sm:p-6 space-y-4">
@@ -500,6 +572,126 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack, onReplayOnbo
           setConfirmResetOpen(false);
         }}
         onCancel={() => setConfirmResetOpen(false)}
+      />
+
+      {/* Permanent Account Deletion Modal with Re-Authentication */}
+      {deleteModalOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="delete-account-title"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/75 backdrop-blur-sm"
+        >
+          <div className="w-full max-w-md rounded-2xl border border-rose-500/30 bg-white dark:bg-[#0E1629] p-6 shadow-2xl space-y-4">
+            <div className="flex items-start gap-3">
+              <AlertTriangle className="w-5 h-5 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+              <div>
+                <h3
+                  id="delete-account-title"
+                  className="text-base font-bold text-slate-900 dark:text-white"
+                >
+                  Konfirmasi Penghapusan Akun Permanen
+                </h3>
+                <p className="mt-1 text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                  Seluruh data akun <strong>{authUser?.email}</strong> di Firestore, cache lokal perangkat ini, dan akun login Firebase akan dihapus permanen. Unduh backup JSON terlebih dahulu jika masih diperlukan.
+                </p>
+              </div>
+            </div>
+
+            {deleteError && (
+              <div
+                role="alert"
+                className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-700 dark:text-rose-300"
+              >
+                {deleteError}
+              </div>
+            )}
+
+            <div className="space-y-3">
+              {authProvider === 'password' && (
+                <div>
+                  <label
+                    htmlFor="delete-pwd"
+                    className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1"
+                  >
+                    Masukkan Password Akun untuk Verifikasi
+                  </label>
+                  <input
+                    id="delete-pwd"
+                    type="password"
+                    autoComplete="current-password"
+                    value={deletePassword}
+                    onChange={(e) => setDeletePassword(e.target.value)}
+                    placeholder="Password akun LIFORA Anda"
+                    className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3.5 text-sm text-slate-900 dark:text-white"
+                  />
+                </div>
+              )}
+
+              {authProvider === 'google' && (
+                <p className="text-xs text-slate-500 dark:text-slate-400 rounded-xl border border-slate-200 dark:border-slate-800 p-3">
+                  Saat menekan tombol hapus, jendela verifikasi Google akan muncul untuk memastikan permintaan ini benar berasal dari pemilik akun.
+                </p>
+              )}
+
+              <div>
+                <label
+                  htmlFor="delete-confirm-phrase"
+                  className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1"
+                >
+                  Ketik <code className="font-mono font-bold text-rose-600 dark:text-rose-400">HAPUS AKUN</code> untuk melanjutkan
+                </label>
+                <input
+                  id="delete-confirm-phrase"
+                  type="text"
+                  value={deleteConfirmText}
+                  onChange={(e) => setDeleteConfirmText(e.target.value)}
+                  placeholder="HAPUS AKUN"
+                  className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3.5 text-sm font-mono text-slate-900 dark:text-white"
+                />
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                disabled={deleteSubmitting}
+                onClick={() => setDeleteModalOpen(false)}
+                className="min-h-[44px] px-4 rounded-xl border border-slate-200 dark:border-slate-700 text-xs sm:text-sm font-medium text-slate-700 dark:text-slate-200 cursor-pointer"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                disabled={deleteSubmitting || deleteConfirmText.trim().toUpperCase() !== 'HAPUS AKUN'}
+                onClick={async () => {
+                  setDeleteError(null);
+                  setDeleteSubmitting(true);
+                  const res = await handleDeleteAccount(
+                    authProvider === 'password' ? deletePassword : undefined
+                  );
+                  setDeleteSubmitting(false);
+                  if (!res.ok) {
+                    setDeleteError(res.error || 'Gagal menghapus akun.');
+                  } else {
+                    setDeleteModalOpen(false);
+                  }
+                }}
+                className="min-h-[44px] px-4 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                {deleteSubmitting && <Loader2 className="w-4 h-4 animate-spin" />}
+                {deleteSubmitting ? 'Menghapus...' : 'Hapus Permanen'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      <LegalModal
+        open={legalOpen}
+        docType={legalDoc}
+        onChangeDoc={setLegalDoc}
+        onClose={() => setLegalOpen(false)}
       />
     </div>
   );

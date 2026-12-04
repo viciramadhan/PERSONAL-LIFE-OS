@@ -1,5 +1,24 @@
 import { initializeApp } from 'firebase/app';
-import { getAuth, GoogleAuthProvider, signInWithPopup, signOut } from 'firebase/auth';
+import {
+  browserLocalPersistence,
+  browserSessionPersistence,
+  createUserWithEmailAndPassword,
+  deleteUser,
+  EmailAuthProvider,
+  getAuth,
+  GoogleAuthProvider,
+  reauthenticateWithCredential,
+  reauthenticateWithPopup,
+  reload,
+  sendEmailVerification,
+  sendPasswordResetEmail,
+  setPersistence,
+  signInWithEmailAndPassword,
+  signInWithPopup,
+  signOut,
+  updateProfile,
+  type User,
+} from 'firebase/auth';
 import {
   doc,
   getDocFromServer,
@@ -39,6 +58,8 @@ export interface FirestoreErrorInfo {
 
 export const firebaseApp = initializeApp(firebaseConfig);
 export const auth = getAuth(firebaseApp);
+auth.languageCode = 'id';
+
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
 
@@ -99,10 +120,102 @@ export async function testFirestoreConnection(): Promise<{ ok: boolean; offline?
   }
 }
 
-export async function signInWithGoogle() {
+export async function configureAuthPersistence(rememberSession: boolean): Promise<void> {
+  await setPersistence(auth, rememberSession ? browserLocalPersistence : browserSessionPersistence);
+}
+
+export async function signInWithEmailPassword(
+  email: string,
+  password: string,
+  rememberSession: boolean
+) {
+  await configureAuthPersistence(rememberSession);
+  return signInWithEmailAndPassword(auth, email.trim().toLowerCase(), password);
+}
+
+export async function registerWithEmailPassword(
+  displayName: string,
+  email: string,
+  password: string
+) {
+  await configureAuthPersistence(true);
+  const credential = await createUserWithEmailAndPassword(
+    auth,
+    email.trim().toLowerCase(),
+    password
+  );
+  const cleanName = displayName.trim();
+  if (cleanName) {
+    await updateProfile(credential.user, { displayName: cleanName });
+  }
+  await sendEmailVerification(credential.user);
+  return credential;
+}
+
+export async function resendCurrentUserVerification(): Promise<void> {
+  if (!auth.currentUser) {
+    throw new Error('Tidak ada sesi akun aktif untuk mengirim ulang verifikasi.');
+  }
+  await sendEmailVerification(auth.currentUser);
+}
+
+export async function refreshCurrentUserSession(): Promise<User | null> {
+  if (!auth.currentUser) return null;
+  await reload(auth.currentUser);
+  if (auth.currentUser.emailVerified) {
+    await auth.currentUser.getIdToken(true);
+  }
+  return auth.currentUser;
+}
+
+export async function sendPasswordReset(email: string): Promise<void> {
+  await sendPasswordResetEmail(auth, email.trim().toLowerCase());
+}
+
+export async function signInWithGoogle(rememberSession = true) {
+  await configureAuthPersistence(rememberSession);
   return signInWithPopup(auth, googleProvider);
 }
 
 export async function signOutUser() {
   return signOut(auth);
+}
+
+export function getPrimaryAuthProvider(user: User | null): 'password' | 'google' | 'other' {
+  if (!user) return 'other';
+  const providers = user.providerData.map((p) => p.providerId);
+  if (providers.includes('password')) return 'password';
+  if (providers.includes('google.com')) return 'google';
+  return 'other';
+}
+
+export async function reauthenticateCurrentUser(password?: string): Promise<void> {
+  const user = auth.currentUser;
+  if (!user) {
+    throw new Error('Sesi pengguna tidak ditemukan.');
+  }
+  const provider = getPrimaryAuthProvider(user);
+  if (provider === 'password') {
+    if (!password || !user.email) {
+      const err = new Error('Masukkan password Anda untuk verifikasi keamanan.') as Error & {
+        code?: string;
+      };
+      err.code = 'auth/wrong-password';
+      throw err;
+    }
+    const cred = EmailAuthProvider.credential(user.email, password);
+    await reauthenticateWithCredential(user, cred);
+    return;
+  }
+  if (provider === 'google') {
+    await reauthenticateWithPopup(user, googleProvider);
+  }
+}
+
+export async function deleteCurrentFirebaseUser(): Promise<void> {
+  const user = auth.currentUser;
+  if (!user) {
+    throw new Error('Sesi pengguna tidak ditemukan.');
+  }
+  await deleteUser(user);
 }

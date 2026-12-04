@@ -30,7 +30,7 @@ import type {
   StrategicGoal,
   UserProfile,
 } from '../types/lifeos';
-import { createSampleWorkspaceState, DIVISION_META } from '../data/defaultData';
+import { createEmptyWorkspaceState, DIVISION_META } from '../data/defaultData';
 
 export const LIFORA_STORAGE_KEY = 'lifora_state_v1';
 export const LEGACY_STORAGE_KEY = 'personal_life_os_state_v1';
@@ -105,18 +105,40 @@ export function loadLocalState(userId?: string): LifeOSState {
       }
     }
   } catch (err) {
-    console.warn('Gagal membaca cache lokal, menggunakan data contoh awal:', err);
+    console.warn('Gagal membaca cache lokal, menyiapkan ruang kerja kosong:', err);
   }
-  return createSampleWorkspaceState();
+  return createEmptyWorkspaceState(userId || 'local-user');
 }
 
 export function saveLocalState(state: LifeOSState, userId?: string): void {
   try {
     const effectiveUid = userId || state.profile.userId;
+    if (!effectiveUid || effectiveUid === 'signed-out') return;
     const key = getStorageKey(effectiveUid);
     localStorage.setItem(key, JSON.stringify(state));
   } catch (err) {
     console.warn('Gagal menyimpan ke localStorage:', err);
+  }
+}
+
+/**
+ * Clears cached private data for a specific signed-out or deleted account from this device.
+ */
+export function clearUserLocalCache(userId?: string): void {
+  try {
+    if (userId && userId !== 'local-user' && userId !== 'signed-out') {
+      localStorage.removeItem(`${USER_STORAGE_PREFIX}${userId}`);
+      localStorage.removeItem(`${PENDING_SYNC_PREFIX}${userId}`);
+    }
+    // Also clear shared/legacy key if it belonged to the signed-out user
+    for (const key of [LIFORA_STORAGE_KEY, LEGACY_STORAGE_KEY]) {
+      const stored = parseStoredState(localStorage.getItem(key));
+      if (stored && userId && stored.profile.userId === userId) {
+        localStorage.removeItem(key);
+      }
+    }
+  } catch {
+    // Ignore storage cleanup errors
   }
 }
 
@@ -346,7 +368,7 @@ export async function loadUserStateFromFirestore(
           createdAt: toIsoString(rawFin.createdAt),
           updatedAt: toIsoString(rawFin.updatedAt),
         }
-      : createSampleWorkspaceState(userId, profile.displayName, profile.email).financeState;
+      : createEmptyWorkspaceState(userId, profile.displayName, profile.email).financeState;
 
     const balanceAssessments: LifeBalanceAssessment[] = balDocs.map((d: Record<string, unknown>) => ({
       id: String(d.id),
@@ -420,7 +442,7 @@ export async function loadUserStateFromFirestore(
       }
     }
 
-    const base = createSampleWorkspaceState(userId, profile.displayName, profile.email);
+    const base = createEmptyWorkspaceState(userId, profile.displayName, profile.email);
     return {
       ...base,
       profile,
@@ -872,3 +894,81 @@ export async function deleteSingleDocFromFirestore(
     handleFirestoreError(err, OperationType.DELETE, path);
   }
 }
+
+const STANDARD_DELETABLE_SUBCOLLECTIONS = [
+  'divisions',
+  'kpis',
+  'visions',
+  'goals',
+  'actions',
+  'dailyLogs',
+  'transactions',
+  'financeState',
+  'balanceAssessments',
+  'aiRecommendations',
+  'alerts',
+] as const;
+
+const POST_PROFILE_SUBCOLLECTIONS = ['snapshots', 'auditRecords'] as const;
+
+/**
+ * Deletes all Firestore documents belonging to the authenticated user during account deletion.
+ * Deletes standard subcollections + root profile doc first, then locked historical subcollections
+ * (which firestore.rules allows deleting strictly after /users/{uid} has been removed).
+ */
+export async function deleteAllUserDataFromFirestore(userId: string): Promise<{
+  deletedDocuments: number;
+  retainedCollections: string[];
+}> {
+  let deletedDocuments = 0;
+  const retainedCollections: string[] = [];
+
+  const collectRefs = async (subcollection: string) => {
+    const q = query(collection(db, 'users', userId, subcollection), where('userId', '==', userId));
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => d.ref);
+  };
+
+  const commitDeletes = async (refs: Array<ReturnType<typeof doc>>) => {
+    const CHUNK = 350;
+    for (let i = 0; i < refs.length; i += CHUNK) {
+      const batch = writeBatch(db);
+      for (const ref of refs.slice(i, i + CHUNK)) {
+        batch.delete(ref);
+      }
+      await batch.commit();
+      deletedDocuments += Math.min(CHUNK, refs.length - i);
+    }
+  };
+
+  // 1. Delete all 11 standard subcollections
+  for (const sub of STANDARD_DELETABLE_SUBCOLLECTIONS) {
+    const refs = await collectRefs(sub);
+    if (refs.length > 0) {
+      await commitDeletes(refs);
+    }
+  }
+
+  // 2. Delete the root user profile document
+  const profileRef = doc(db, 'users', userId);
+  const profileSnap = await getDoc(profileRef);
+  if (profileSnap.exists()) {
+    await deleteDoc(profileRef);
+    deletedDocuments += 1;
+  }
+
+  // 3. Delete historical snapshots & auditRecords now that /users/{uid} no longer exists
+  for (const sub of POST_PROFILE_SUBCOLLECTIONS) {
+    try {
+      const refs = await collectRefs(sub);
+      if (refs.length > 0) {
+        await commitDeletes(refs);
+      }
+    } catch {
+      retainedCollections.push(sub);
+    }
+  }
+
+  return { deletedDocuments, retainedCollections };
+}
+

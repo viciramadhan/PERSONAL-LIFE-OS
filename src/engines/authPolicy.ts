@@ -1,0 +1,247 @@
+import type { AppTab } from '../types/navigation';
+
+export type AuthAccessState =
+  | 'loading'
+  | 'unauthenticated'
+  | 'unverified_email'
+  | 'authenticated';
+
+export interface AuthUserLike {
+  uid: string;
+  email?: string | null;
+  emailVerified: boolean;
+}
+
+export interface PasswordValidationResult {
+  valid: boolean;
+  score: 0 | 1 | 2 | 3 | 4;
+  label: 'Sangat Lemah' | 'Lemah' | 'Cukup' | 'Kuat' | 'Sangat Kuat';
+  errors: string[];
+  checks: {
+    minLength: boolean;
+    hasUppercase: boolean;
+    hasLowercase: boolean;
+    hasNumber: boolean;
+    hasSymbol: boolean;
+  };
+}
+
+export interface RegistrationValidationResult {
+  valid: boolean;
+  errors: {
+    displayName?: string;
+    email?: string;
+    password?: string;
+    confirmPassword?: string;
+    consent?: string;
+  };
+}
+
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+const SAFE_TABS: readonly AppTab[] = [
+  'beranda',
+  'aktivitas',
+  'perkembangan',
+  'keuangan',
+  'advisor',
+  'pengaturan',
+];
+
+const PATH_TO_TAB: Record<string, AppTab> = {
+  '/': 'beranda',
+  '/beranda': 'beranda',
+  '/dashboard': 'beranda',
+  '/aktivitas': 'aktivitas',
+  '/perkembangan': 'perkembangan',
+  '/keuangan': 'keuangan',
+  '/advisor': 'advisor',
+  '/ai-advisor': 'advisor',
+  '/pengaturan': 'pengaturan',
+  '/settings': 'pengaturan',
+};
+
+export function validateEmail(email: string): boolean {
+  const trimmed = email.trim().toLowerCase();
+  if (!trimmed || trimmed.length > 200) return false;
+  return EMAIL_PATTERN.test(trimmed);
+}
+
+export function validatePasswordStrength(password: string): PasswordValidationResult {
+  const checks = {
+    minLength: password.length >= 8,
+    hasUppercase: /[A-Z]/.test(password),
+    hasLowercase: /[a-z]/.test(password),
+    hasNumber: /[0-9]/.test(password),
+    hasSymbol: /[^A-Za-z0-9]/.test(password),
+  };
+
+  const errors: string[] = [];
+  if (!checks.minLength) errors.push('Minimal 8 karakter.');
+  if (!checks.hasUppercase) errors.push('Harus mengandung minimal 1 huruf besar (A–Z).');
+  if (!checks.hasLowercase) errors.push('Harus mengandung minimal 1 huruf kecil (a–z).');
+  if (!checks.hasNumber) errors.push('Harus mengandung minimal 1 angka (0–9).');
+
+  let scoreCount = 0;
+  if (checks.minLength) scoreCount++;
+  if (checks.hasUppercase && checks.hasLowercase) scoreCount++;
+  if (checks.hasNumber) scoreCount++;
+  if (checks.hasSymbol || password.length >= 12) scoreCount++;
+
+  const score = Math.min(4, scoreCount) as 0 | 1 | 2 | 3 | 4;
+  const labels: Record<0 | 1 | 2 | 3 | 4, PasswordValidationResult['label']> = {
+    0: 'Sangat Lemah',
+    1: 'Lemah',
+    2: 'Cukup',
+    3: 'Kuat',
+    4: 'Sangat Kuat',
+  };
+
+  return {
+    valid: errors.length === 0,
+    score,
+    label: labels[score],
+    errors,
+    checks,
+  };
+}
+
+export function validateRegistrationInput(input: {
+  displayName: string;
+  email: string;
+  password: string;
+  confirmPassword: string;
+  acceptedPolicies: boolean;
+}): RegistrationValidationResult {
+  const errors: RegistrationValidationResult['errors'] = {};
+  const trimmedName = input.displayName.trim();
+
+  if (trimmedName.length < 2) {
+    errors.displayName = 'Masukkan nama lengkap minimal 2 karakter.';
+  } else if (trimmedName.length > 120) {
+    errors.displayName = 'Nama lengkap maksimal 120 karakter.';
+  }
+
+  if (!validateEmail(input.email)) {
+    errors.email = 'Format alamat email tidak valid.';
+  }
+
+  const pwd = validatePasswordStrength(input.password);
+  if (!pwd.valid) {
+    errors.password = pwd.errors[0];
+  }
+
+  if (!input.confirmPassword || input.password !== input.confirmPassword) {
+    errors.confirmPassword = 'Konfirmasi password tidak cocok dengan password.';
+  }
+
+  if (!input.acceptedPolicies) {
+    errors.consent = 'Anda perlu menyetujui Kebijakan Privasi dan Syarat Penggunaan.';
+  }
+
+  return {
+    valid: Object.keys(errors).length === 0,
+    errors,
+  };
+}
+
+/**
+ * Deterministic application-level authentication guard.
+ * Enforces mandatory sign-in AND verified email before any private view or data access.
+ */
+export function evaluateAuthAccess(
+  user: AuthUserLike | null,
+  authReady: boolean
+): AuthAccessState {
+  if (!authReady) return 'loading';
+  if (!user || !user.uid) return 'unauthenticated';
+  if (!user.emailVerified) return 'unverified_email';
+  return 'authenticated';
+}
+
+/**
+ * Resolves a deep link path/query into a verified internal AppTab.
+ * Rejects external URLs, protocol schemes, or unknown paths to prevent open redirects.
+ */
+export function resolveSafeRedirectTab(pathname: string, search = ''): AppTab {
+  try {
+    if (search) {
+      const params = new URLSearchParams(search);
+      const tabParam = (params.get('tab') || '').trim().toLowerCase() as AppTab;
+      if ((SAFE_TABS as readonly string[]).includes(tabParam)) {
+        return tabParam;
+      }
+    }
+    const cleanPath = pathname.trim().toLowerCase().replace(/\/+$/, '') || '/';
+    if (cleanPath.startsWith('http:') || cleanPath.startsWith('https:') || cleanPath.startsWith('javascript:')) {
+      return 'beranda';
+    }
+    return PATH_TO_TAB[cleanPath] || 'beranda';
+  } catch {
+    return 'beranda';
+  }
+}
+
+export function mapFirebaseAuthError(error: unknown): string {
+  const code =
+    error && typeof error === 'object' && 'code' in error
+      ? String((error as { code?: unknown }).code || '')
+      : '';
+
+  switch (code) {
+    case 'auth/invalid-email':
+      return 'Format alamat email tidak valid. Periksa kembali penulisan email Anda.';
+    case 'auth/user-disabled':
+      return 'Akun ini sedang dinonaktifkan. Hubungi dukungan LIFORA untuk bantuan.';
+    case 'auth/user-not-found':
+      return 'Email belum terdaftar di LIFORA. Silakan daftar akun baru terlebih dahulu.';
+    case 'auth/wrong-password':
+    case 'auth/invalid-credential':
+    case 'auth/invalid-login-credentials':
+      return 'Email atau password tidak sesuai. Periksa kembali atau gunakan Lupa Password.';
+    case 'auth/email-already-in-use':
+      return 'Email ini sudah terdaftar. Silakan masuk menggunakan email tersebut atau reset password.';
+    case 'auth/weak-password':
+      return 'Password terlalu lemah. Gunakan minimal 8 karakter dengan huruf besar, huruf kecil, dan angka.';
+    case 'auth/too-many-requests':
+      return 'Terlalu banyak percobaan dalam waktu singkat. Tunggu beberapa menit lalu coba lagi.';
+    case 'auth/network-request-failed':
+      return 'Koneksi internet tidak stabil. Periksa jaringan Anda lalu coba lagi.';
+    case 'auth/popup-closed-by-user':
+    case 'auth/cancelled-popup-request':
+      return 'Jendela login Google ditutup sebelum proses selesai. Anda dapat mencoba kembali kapan saja.';
+    case 'auth/popup-blocked':
+      return 'Browser memblokir jendela login Google. Izinkan popup untuk melanjutkan.';
+    case 'auth/operation-not-allowed':
+      return 'Metode login Email/Password belum diaktifkan di Firebase Console proyek ini. Aktifkan di Authentication > Sign-in method.';
+    case 'auth/requires-recent-login':
+      return 'Demi keamanan, silakan masukkan ulang kredensial atau masuk kembali terlebih dahulu sebelum menghapus akun.';
+    case 'auth/unauthorized-domain':
+      return 'Domain aplikasi belum terdaftar di Authorized Domains Firebase Authentication.';
+    default:
+      return 'Proses autentikasi belum berhasil. Periksa koneksi Anda dan coba kembali.';
+  }
+}
+
+/**
+ * Returns the HTTPS API base URL for server requests.
+ * On web/PWA uses same-origin relative paths; on native Capacitor Android uses VITE_API_BASE_URL.
+ */
+export function resolveApiUrl(endpointPath: string): string {
+  const cleanEndpoint = endpointPath.startsWith('/') ? endpointPath : `/${endpointPath}`;
+  const configuredBase = (
+    (import.meta as unknown as { env?: Record<string, string | undefined> }).env?.VITE_API_BASE_URL || ''
+  ).trim();
+
+  const isCapacitorNative =
+    typeof window !== 'undefined' &&
+    Boolean((window as unknown as { Capacitor?: { isNativePlatform?: () => boolean } }).Capacitor?.isNativePlatform?.());
+
+  if (configuredBase && (isCapacitorNative || configuredBase.startsWith('https://'))) {
+    if (!configuredBase.startsWith('https://')) {
+      throw new Error('Konfigurasi server produksi wajib menggunakan HTTPS.');
+    }
+    return `${configuredBase.replace(/\/+$/, '')}${cleanEndpoint}`;
+  }
+
+  return cleanEndpoint;
+}

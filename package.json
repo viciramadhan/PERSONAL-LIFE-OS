@@ -12,7 +12,7 @@
     "lint": "tsc --noEmit",
     "test:audit": "tsx scripts/runAudit.ts",
     "android:assets": "node scripts/generateAndroidAssets.mjs",
-    "cap:sync": "npm run build && npx cap sync android"
+    "cap:sync": "node scripts/verifyAndroidBackendEnv.mjs --pre-build && npm run build && npx cap sync android && node scripts/verifyAndroidBackendEnv.mjs --post-sync"
   },
   "dependencies": {
     "@capacitor/android": "7",
@@ -23,6 +23,7 @@
     "@capacitor/network": "7",
     "@capacitor/splash-screen": "7",
     "@capacitor/status-bar": "7",
+    "@capgo/capacitor-social-login": "7.20.0",
     "@firebase/eslint-plugin-security-rules": "^0.0.2",
     "@google/genai": "^3.7.0",
     "@tailwindcss/vite": "^4.3.3",

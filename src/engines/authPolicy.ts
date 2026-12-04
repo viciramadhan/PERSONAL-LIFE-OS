@@ -181,11 +181,61 @@ export function resolveSafeRedirectTab(pathname: string, search = ''): AppTab {
   }
 }
 
+export interface SafeAuthErrorDiagnostic {
+  code: string;
+  message: string;
+  customData?: Record<string, string | number | boolean | null>;
+}
+
+const SENSITIVE_KEY_PATTERN = /(token|secret|password|private|key|credential|authorization|cookie)/i;
+const JWT_LIKE_PATTERN = /eyJ[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+/g;
+
+function redactSensitiveText(text: string): string {
+  return text.replace(JWT_LIKE_PATTERN, '[REDACTED_JWT]').slice(0, 400);
+}
+
+/**
+ * Extracts diagnostic fields (code, message, safe customData) from Firebase/native auth errors
+ * while strictly stripping tokens, credentials, passwords, or private keys.
+ */
+export function extractSafeAuthErrorDiagnostics(error: unknown): SafeAuthErrorDiagnostic {
+  const errObj = error && typeof error === 'object' ? (error as Record<string, unknown>) : null;
+  const rawCode = errObj && typeof errObj.code === 'string' ? errObj.code : 'unknown';
+  const rawMessage =
+    error instanceof Error
+      ? error.message
+      : errObj && typeof errObj.message === 'string'
+        ? errObj.message
+        : String(error ?? 'Unknown error');
+
+  let safeCustomData: Record<string, string | number | boolean | null> | undefined;
+  const rawCustomData = errObj?.customData;
+  if (rawCustomData && typeof rawCustomData === 'object' && !Array.isArray(rawCustomData)) {
+    const filtered: Record<string, string | number | boolean | null> = {};
+    for (const [k, v] of Object.entries(rawCustomData as Record<string, unknown>)) {
+      if (SENSITIVE_KEY_PATTERN.test(k)) continue;
+      if (typeof v === 'string') {
+        filtered[k] = redactSensitiveText(v);
+      } else if (typeof v === 'number' || typeof v === 'boolean' || v === null) {
+        filtered[k] = v;
+      }
+    }
+    if (Object.keys(filtered).length > 0) {
+      safeCustomData = filtered;
+    }
+  }
+
+  return {
+    code: rawCode.slice(0, 120),
+    message: redactSensitiveText(rawMessage),
+    ...(safeCustomData ? { customData: safeCustomData } : {}),
+  };
+}
+
 export function mapFirebaseAuthError(error: unknown): string {
-  const code =
-    error && typeof error === 'object' && 'code' in error
-      ? String((error as { code?: unknown }).code || '')
-      : '';
+  const diag = extractSafeAuthErrorDiagnostics(error);
+  const code = diag.code;
+  const lowerMsg = diag.message.toLowerCase();
 
   switch (code) {
     case 'auth/invalid-email':
@@ -195,9 +245,10 @@ export function mapFirebaseAuthError(error: unknown): string {
     case 'auth/user-not-found':
       return 'Email belum terdaftar di LIFORA. Silakan daftar akun baru terlebih dahulu.';
     case 'auth/wrong-password':
-    case 'auth/invalid-credential':
     case 'auth/invalid-login-credentials':
       return 'Email atau password tidak sesuai. Periksa kembali atau gunakan Lupa Password.';
+    case 'auth/invalid-credential':
+      return 'Email/password atau kredensial login Google tidak valid. Silakan coba masuk kembali.';
     case 'auth/email-already-in-use':
       return 'Email ini sudah terdaftar. Silakan masuk menggunakan email tersebut atau reset password.';
     case 'auth/weak-password':
@@ -212,14 +263,46 @@ export function mapFirebaseAuthError(error: unknown): string {
     case 'auth/popup-blocked':
       return 'Browser memblokir jendela login Google. Izinkan popup untuk melanjutkan.';
     case 'auth/operation-not-allowed':
-      return 'Metode login Email/Password belum diaktifkan di Firebase Console proyek ini. Aktifkan di Authentication > Sign-in method.';
+      return 'Metode login ini belum diaktifkan di Firebase Console proyek ini. Aktifkan di Authentication > Sign-in method.';
     case 'auth/requires-recent-login':
       return 'Demi keamanan, silakan masukkan ulang kredensial atau masuk kembali terlebih dahulu sebelum menghapus akun.';
     case 'auth/unauthorized-domain':
       return 'Domain aplikasi belum terdaftar di Authorized Domains Firebase Authentication.';
+    case 'auth/account-exists-with-different-credential':
+      return 'Email ini sudah terdaftar dengan metode masuk lain. Gunakan metode masuk sebelumnya.';
     default:
-      return 'Proses autentikasi belum berhasil. Periksa koneksi Anda dan coba kembali.';
+      break;
   }
+
+  // Native Android Credential Manager / Google Sign-In messages
+  if (
+    lowerMsg.includes('cancel') ||
+    lowerMsg.includes('user canceled') ||
+    lowerMsg.includes('user cancelled') ||
+    lowerMsg.includes('activity is cancelled')
+  ) {
+    return 'Pemilihan akun Google dibatalkan. Anda dapat mencoba kembali kapan saja.';
+  }
+  if (
+    lowerMsg.includes('no credentials available') ||
+    lowerMsg.includes('cannot find a matching credential') ||
+    lowerMsg.includes('nocredentialexception')
+  ) {
+    return 'Tidak ada akun Google yang siap digunakan atau sertifikat SHA-1 Android (com.lifora.app) belum terdaftar di Firebase Console.';
+  }
+  if (
+    lowerMsg.includes('developer_error') ||
+    lowerMsg.includes('[10]') ||
+    lowerMsg.includes('10:') ||
+    lowerMsg.includes('client id')
+  ) {
+    return 'Konfigurasi Google Sign-In Android (SHA-1/SHA-256 atau OAuth Client ID untuk com.lifora.app) belum cocok di Firebase Console.';
+  }
+  if (lowerMsg.includes('network') || lowerMsg.includes('offline')) {
+    return 'Koneksi internet tidak stabil. Periksa jaringan Anda lalu coba lagi.';
+  }
+
+  return 'Proses autentikasi belum berhasil. Periksa koneksi Anda dan coba kembali.';
 }
 
 const FORBIDDEN_DEV_HOSTS = new Set(['localhost', '127.0.0.1', '0.0.0.0', '10.0.2.2', '::1']);

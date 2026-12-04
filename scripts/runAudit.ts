@@ -3,6 +3,7 @@ import path from 'path';
 import { runComprehensiveAudit, type AuditTestResult } from '../src/engines/auditEngine';
 import {
   evaluateAuthAccess,
+  extractSafeAuthErrorDiagnostics,
   mapFirebaseAuthError,
   resolveApiUrl,
   resolveSafeRedirectTab,
@@ -265,6 +266,36 @@ async function runAuthAndAndroidSecurityTests(): Promise<AuditTestResult[]> {
     `Package=${capCfg.appId}, TargetSDK=36, Permissions=${perms.join(', ')}, HTTPSOnly=true, AllowBackup=false`
   );
 
+  // AUTH-DIAG-01: Safe diagnostic extraction redacts tokens/keys & maps Android Credential Manager errors
+  const fakeJwt = 'eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIxMjM0NSJ9.signature123';
+  const safeDiag = extractSafeAuthErrorDiagnostics({
+    code: 'auth/invalid-credential',
+    message: `Token gagal: ${fakeJwt}`,
+    customData: {
+      appName: '[DEFAULT]',
+      email: 'user@example.com',
+      idToken: fakeJwt,
+      accessToken: 'ya29.secret',
+      privateKey: '-----BEGIN PRIVATE KEY-----',
+    },
+  });
+  const nativeCancelMsg = mapFirebaseAuthError(new Error('Google Sign-In failed: User canceled the request'));
+  const nativeShaMsg = mapFirebaseAuthError(new Error('Google Sign-In failed: No credentials available'));
+  const serializedDiag = JSON.stringify(safeDiag);
+  push(
+    'AUTH-DIAG-01',
+    'Logging diagnostik auth aman (mencatat code/message/customData aman & menyensor seluruh token/private key)',
+    safeDiag.code === 'auth/invalid-credential' &&
+      safeDiag.message.includes('[REDACTED_JWT]') &&
+      !serializedDiag.includes(fakeJwt) &&
+      !serializedDiag.includes('ya29.secret') &&
+      !serializedDiag.includes('PRIVATE KEY') &&
+      safeDiag.customData?.appName === '[DEFAULT]' &&
+      nativeCancelMsg.includes('dibatalkan') &&
+      nativeShaMsg.includes('SHA-1'),
+    `Code=${safeDiag.code}, JwtRedacted=${!serializedDiag.includes(fakeJwt)}, SafeKeys=${Object.keys(safeDiag.customData || {}).join(',')}`
+  );
+
   // ANDROID-RES-01: Verify zero duplicate Android resources across values/, drawable/, mipmap/, xml/
   const resRoot = path.join(root, 'android/app/src/main/res');
   const walkRes = (dir: string): string[] => {
@@ -342,6 +373,44 @@ async function runAuthAndAndroidSecurityTests(): Promise<AuditTestResult[]> {
       nativeResolved === 'https://lifora-prod.asia-east1.run.app/api/advisor/analyze' &&
       nativeMissingBlocked,
     `WebSameOrigin=${webSameOrigin}, NativeResolved=${nativeResolved}, HttpBlocked=${httpBlocked}, LocalhostBlocked=${localhostBlocked}, NativeMissingBlocked=${nativeMissingBlocked}`
+  );
+
+  // ANDROID-ENV-01: GitHub Actions workflow & cap:sync strictly require valid HTTPS VITE_API_BASE_URL for ALL Android builds (Debug & Release)
+  const workflowYml = fs.readFileSync(
+    path.join(root, '.github/workflows/android-release.yml'),
+    'utf8'
+  );
+  const pkgJson = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
+  const { validateAndroidBackendUrl } = await import('./verifyAndroidBackendEnv.mjs');
+  const envEmptyBlocked = !validateAndroidBackendUrl('').ok;
+  const envHttpBlocked = !validateAndroidBackendUrl('http://lifora-prod.asia-east1.run.app').ok;
+  const envLocalhostBlocked = !validateAndroidBackendUrl('https://localhost:3000').ok;
+  const envLoopbackBlocked = !validateAndroidBackendUrl('https://127.0.0.1').ok;
+  const envEmuLoopbackBlocked = !validateAndroidBackendUrl('https://10.0.2.2').ok;
+  const envInvalidHostBlocked = !validateAndroidBackendUrl('https://invalidhost').ok;
+  const envValidCloudRun = validateAndroidBackendUrl('https://lifora-prod-xyz.a.run.app/');
+  const workflowUnconditionalPreBuild =
+    workflowYml.includes('node scripts/verifyAndroidBackendEnv.mjs --pre-build') &&
+    !workflowYml.includes('if [ "${BUILD_RELEASE}" = "true" ]; then\n            if [ -z "${VITE_API_BASE_URL}"');
+  const capSyncProtected =
+    typeof pkgJson.scripts?.['cap:sync'] === 'string' &&
+    pkgJson.scripts['cap:sync'].includes('--pre-build') &&
+    pkgJson.scripts['cap:sync'].includes('--post-sync');
+
+  push(
+    'ANDROID-ENV-01',
+    'Workflow Android & cap:sync mewajibkan VITE_API_BASE_URL HTTPS non-localhost untuk SEMUA build Android (Debug & Release)',
+    envEmptyBlocked &&
+      envHttpBlocked &&
+      envLocalhostBlocked &&
+      envLoopbackBlocked &&
+      envEmuLoopbackBlocked &&
+      envInvalidHostBlocked &&
+      envValidCloudRun.ok &&
+      envValidCloudRun.origin === 'https://lifora-prod-xyz.a.run.app' &&
+      workflowUnconditionalPreBuild &&
+      capSyncProtected,
+    `EmptyBlocked=${envEmptyBlocked}, HttpBlocked=${envHttpBlocked}, LoopbacksBlocked=${envLocalhostBlocked && envLoopbackBlocked && envEmuLoopbackBlocked}, WorkflowEnforced=${workflowUnconditionalPreBuild}, CapSyncProtected=${capSyncProtected}`
   );
 
   return results;

@@ -1,3 +1,5 @@
+import { Capacitor } from '@capacitor/core';
+import { SocialLogin } from '@capgo/capacitor-social-login';
 import { initializeApp } from 'firebase/app';
 import {
   browserLocalPersistence,
@@ -13,11 +15,13 @@ import {
   sendEmailVerification,
   sendPasswordResetEmail,
   setPersistence,
+  signInWithCredential,
   signInWithEmailAndPassword,
   signInWithPopup,
   signOut,
   updateProfile,
   type User,
+  type UserCredential,
 } from 'firebase/auth';
 import {
   doc,
@@ -29,6 +33,7 @@ import {
   type Firestore,
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
+import { extractSafeAuthErrorDiagnostics } from '../engines/authPolicy';
 
 export enum OperationType {
   CREATE = 'create',
@@ -62,6 +67,68 @@ auth.languageCode = 'id';
 
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
+
+let nativeSocialLoginInitialized = false;
+
+export function isNativeMobilePlatform(): boolean {
+  try {
+    return Capacitor.isNativePlatform();
+  } catch {
+    return false;
+  }
+}
+
+function logSafeAuthDiagnostic(stage: string, error: unknown): void {
+  const diag = extractSafeAuthErrorDiagnostics(error);
+  console.error(
+    `[LIFORA Auth Diagnostic] stage=${stage}`,
+    JSON.stringify({
+      platform: isNativeMobilePlatform() ? Capacitor.getPlatform() : 'web',
+      projectId: firebaseConfig.projectId,
+      authDomain: firebaseConfig.authDomain,
+      hasWebClientId: Boolean(firebaseConfig.oAuthClientId),
+      code: diag.code,
+      message: diag.message,
+      ...(diag.customData ? { customData: diag.customData } : {}),
+    })
+  );
+}
+
+async function ensureNativeGoogleSignInInitialized(): Promise<void> {
+  if (nativeSocialLoginInitialized) return;
+  const webClientId = (firebaseConfig.oAuthClientId || '').trim();
+  if (!webClientId) {
+    throw new Error('Konfigurasi Google Web Client ID (oAuthClientId) tidak ditemukan.');
+  }
+  await SocialLogin.initialize({
+    google: {
+      webClientId,
+      mode: 'online',
+    },
+  });
+  nativeSocialLoginInitialized = true;
+}
+
+async function obtainNativeGoogleCredential() {
+  await ensureNativeGoogleSignInInitialized();
+  const response = await SocialLogin.login({
+    provider: 'google',
+    options: {
+      style: 'standard',
+      filterByAuthorizedAccounts: false,
+      autoSelectEnabled: false,
+    },
+  });
+
+  if (response.result.responseType !== 'online' || !response.result.idToken) {
+    throw new Error('Google Sign-In Android tidak mengembalikan ID token yang valid.');
+  }
+
+  return GoogleAuthProvider.credential(
+    response.result.idToken,
+    response.result.accessToken?.token || undefined
+  );
+}
 
 let firestoreInstance: Firestore;
 try {
@@ -129,8 +196,13 @@ export async function signInWithEmailPassword(
   password: string,
   rememberSession: boolean
 ) {
-  await configureAuthPersistence(rememberSession);
-  return signInWithEmailAndPassword(auth, email.trim().toLowerCase(), password);
+  try {
+    await configureAuthPersistence(rememberSession);
+    return await signInWithEmailAndPassword(auth, email.trim().toLowerCase(), password);
+  } catch (error) {
+    logSafeAuthDiagnostic('email_password_sign_in', error);
+    throw error;
+  }
 }
 
 export async function registerWithEmailPassword(
@@ -138,18 +210,23 @@ export async function registerWithEmailPassword(
   email: string,
   password: string
 ) {
-  await configureAuthPersistence(true);
-  const credential = await createUserWithEmailAndPassword(
-    auth,
-    email.trim().toLowerCase(),
-    password
-  );
-  const cleanName = displayName.trim();
-  if (cleanName) {
-    await updateProfile(credential.user, { displayName: cleanName });
+  try {
+    await configureAuthPersistence(true);
+    const credential = await createUserWithEmailAndPassword(
+      auth,
+      email.trim().toLowerCase(),
+      password
+    );
+    const cleanName = displayName.trim();
+    if (cleanName) {
+      await updateProfile(credential.user, { displayName: cleanName });
+    }
+    await sendEmailVerification(credential.user);
+    return credential;
+  } catch (error) {
+    logSafeAuthDiagnostic('email_password_register', error);
+    throw error;
   }
-  await sendEmailVerification(credential.user);
-  return credential;
 }
 
 export async function resendCurrentUserVerification(): Promise<void> {
@@ -172,12 +249,37 @@ export async function sendPasswordReset(email: string): Promise<void> {
   await sendPasswordResetEmail(auth, email.trim().toLowerCase());
 }
 
-export async function signInWithGoogle(rememberSession = true) {
-  await configureAuthPersistence(rememberSession);
-  return signInWithPopup(auth, googleProvider);
+/**
+ * Unified Google Sign-In:
+ * - Native Capacitor Android: uses Android Credential Manager via @capgo/capacitor-social-login,
+ *   then exchanges the native Google ID token into Firebase Auth via signInWithCredential.
+ * - Web / PWA: uses Firebase Web SDK signInWithPopup.
+ */
+export async function signInWithGoogle(rememberSession = true): Promise<UserCredential> {
+  try {
+    await configureAuthPersistence(rememberSession);
+    if (isNativeMobilePlatform()) {
+      const firebaseCredential = await obtainNativeGoogleCredential();
+      return await signInWithCredential(auth, firebaseCredential);
+    }
+    return await signInWithPopup(auth, googleProvider);
+  } catch (error) {
+    logSafeAuthDiagnostic(
+      isNativeMobilePlatform() ? 'google_sign_in_native' : 'google_sign_in_web',
+      error
+    );
+    throw error;
+  }
 }
 
 export async function signOutUser() {
+  if (isNativeMobilePlatform() && nativeSocialLoginInitialized) {
+    try {
+      await SocialLogin.logout({ provider: 'google' });
+    } catch {
+      // Non-fatal: still clear Firebase Auth session below
+    }
+  }
   return signOut(auth);
 }
 
@@ -208,7 +310,17 @@ export async function reauthenticateCurrentUser(password?: string): Promise<void
     return;
   }
   if (provider === 'google') {
-    await reauthenticateWithPopup(user, googleProvider);
+    try {
+      if (isNativeMobilePlatform()) {
+        const firebaseCredential = await obtainNativeGoogleCredential();
+        await reauthenticateWithCredential(user, firebaseCredential);
+        return;
+      }
+      await reauthenticateWithPopup(user, googleProvider);
+    } catch (error) {
+      logSafeAuthDiagnostic('google_reauthenticate', error);
+      throw error;
+    }
   }
 }
 

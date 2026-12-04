@@ -38,6 +38,23 @@ jobs:
         with:
           packages: 'platforms;android-36 build-tools;36.0.0 platform-tools'
 
+      - name: Pre-build validation — Require valid HTTPS VITE_API_BASE_URL for ALL Android builds (Debug & Release)
+        id: release_check
+        env:
+          BUILD_RELEASE: ${{ inputs.build_release }}
+          VITE_API_BASE_URL: ${{ secrets.VITE_API_BASE_URL }}
+          LIFORA_KEYSTORE_BASE64: ${{ secrets.LIFORA_KEYSTORE_BASE64 }}
+          LIFORA_KEYSTORE_PASSWORD: ${{ secrets.LIFORA_KEYSTORE_PASSWORD }}
+          LIFORA_KEY_ALIAS: ${{ secrets.LIFORA_KEY_ALIAS }}
+          LIFORA_KEY_PASSWORD: ${{ secrets.LIFORA_KEY_PASSWORD }}
+        run: |
+          node scripts/verifyAndroidBackendEnv.mjs --pre-build
+          if [ "${BUILD_RELEASE}" = "true" ] && [ -n "${LIFORA_KEYSTORE_BASE64}" ] && [ -n "${LIFORA_KEYSTORE_PASSWORD}" ] && [ -n "${LIFORA_KEY_ALIAS}" ] && [ -n "${LIFORA_KEY_PASSWORD}" ]; then
+            echo "can_sign_release=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "can_sign_release=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Install dependencies & verify TypeScript + Audit Suite
         run: |
           if [ -f bun.lock ]; then
@@ -50,29 +67,7 @@ jobs:
           npm run lint
           npm run test:audit
 
-      - name: Validate production backend URL & signing secrets availability
-        id: release_check
-        env:
-          BUILD_RELEASE: ${{ inputs.build_release }}
-          VITE_API_BASE_URL: ${{ secrets.VITE_API_BASE_URL }}
-          LIFORA_KEYSTORE_BASE64: ${{ secrets.LIFORA_KEYSTORE_BASE64 }}
-          LIFORA_KEYSTORE_PASSWORD: ${{ secrets.LIFORA_KEYSTORE_PASSWORD }}
-          LIFORA_KEY_ALIAS: ${{ secrets.LIFORA_KEY_ALIAS }}
-          LIFORA_KEY_PASSWORD: ${{ secrets.LIFORA_KEY_PASSWORD }}
-        run: |
-          if [ "${BUILD_RELEASE}" = "true" ]; then
-            if [ -z "${VITE_API_BASE_URL}" ] || [[ "${VITE_API_BASE_URL}" != https://* ]]; then
-              echo "::error::VITE_API_BASE_URL secret wajib diisi dengan URL HTTPS produksi Cloud Run sebelum build release."
-              exit 1
-            fi
-          fi
-          if [ "${BUILD_RELEASE}" = "true" ] && [ -n "${LIFORA_KEYSTORE_BASE64}" ] && [ -n "${LIFORA_KEYSTORE_PASSWORD}" ] && [ -n "${LIFORA_KEY_ALIAS}" ] && [ -n "${LIFORA_KEY_PASSWORD}" ]; then
-            echo "can_sign_release=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "can_sign_release=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Build production web bundle & sync Capacitor Android
+      - name: Build production web bundle, sync Capacitor Android & verify embedded backend URL
         env:
           VITE_API_BASE_URL: ${{ secrets.VITE_API_BASE_URL }}
         run: |

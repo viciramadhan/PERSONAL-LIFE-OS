@@ -1,41 +1,45 @@
 import React, { useState } from 'react';
 import {
-  BarChart3,
   CalendarCheck,
   Compass,
   LayoutDashboard,
   Moon,
+  Plus,
   Settings,
   Sparkles,
   Sun,
-  Target,
+  TrendingUp,
+  Wallet,
   X,
 } from 'lucide-react';
 import { LifeOSProvider, useLifeOS } from './context/LifeOSContext';
 import { HomeView } from './views/HomeView';
-import { LifeGoalsView } from './views/LifeGoalsView';
 import { DailyLogView } from './views/DailyLogView';
-import { AnalyticsView } from './views/AnalyticsView';
+import { ProgressView } from './views/ProgressView';
+import { FinanceView } from './views/FinanceView';
 import { AIAdvisorView } from './views/AIAdvisorView';
 import { SettingsView } from './views/SettingsView';
+import { QuickInputSheet } from './components/QuickInputSheet';
+import { formatPeriodLabel } from './components/UXHelpers';
 import {
   AppErrorBoundary,
   OfflineIndicator,
   PWAInstallButton,
 } from './components/SystemShellControls';
+import type { AppTab, QuickInputMode } from './types/navigation';
 
-type MainTab = 'home' | 'goals' | 'daily' | 'analytics' | 'advisor' | 'settings';
+const ONBOARDING_STORAGE_KEY = 'lifeos_onboarding_dismissed_v1';
 
 const NAV_ITEMS: Array<{
-  id: Exclude<MainTab, 'settings'>;
+  id: Exclude<AppTab, 'pengaturan'>;
   label: string;
   mobileLabel: string;
   icon: React.ComponentType<{ className?: string }>;
 }> = [
-  { id: 'home', label: 'Home', mobileLabel: 'Home', icon: LayoutDashboard },
-  { id: 'goals', label: 'Life Goals', mobileLabel: 'Goals', icon: Target },
-  { id: 'daily', label: 'Daily Log', mobileLabel: 'Daily', icon: CalendarCheck },
-  { id: 'analytics', label: 'Analytics', mobileLabel: 'Analytics', icon: BarChart3 },
+  { id: 'beranda', label: 'Beranda', mobileLabel: 'Beranda', icon: LayoutDashboard },
+  { id: 'aktivitas', label: 'Aktivitas', mobileLabel: 'Aktivitas', icon: CalendarCheck },
+  { id: 'perkembangan', label: 'Perkembangan', mobileLabel: 'Progres', icon: TrendingUp },
+  { id: 'keuangan', label: 'Keuangan', mobileLabel: 'Keuangan', icon: Wallet },
   { id: 'advisor', label: 'AI Advisor', mobileLabel: 'Advisor', icon: Sparkles },
 ];
 
@@ -49,6 +53,14 @@ const PERIOD_OPTIONS = [
   '2027-01',
 ];
 
+function readInitialOnboarding(): boolean {
+  try {
+    return localStorage.getItem(ONBOARDING_STORAGE_KEY) !== '1';
+  } catch {
+    return true;
+  }
+}
+
 const LifeOSShell: React.FC = () => {
   const {
     state,
@@ -60,18 +72,49 @@ const LifeOSShell: React.FC = () => {
     toggleTheme,
   } = useLifeOS();
 
-  const [activeTab, setActiveTab] = useState<MainTab>('home');
+  const [activeTab, setActiveTab] = useState<AppTab>('beranda');
+  const [previousTab, setPreviousTab] = useState<Exclude<AppTab, 'pengaturan'>>('beranda');
   const [subTab, setSubTab] = useState<string | undefined>(undefined);
+  const [quickInputOpen, setQuickInputOpen] = useState(false);
+  const [quickInputMode, setQuickInputMode] = useState<QuickInputMode>('activity');
+  const [showOnboarding, setShowOnboarding] = useState<boolean>(readInitialOnboarding);
 
-  const handleNavigate = (tab: MainTab, targetSubTab?: string) => {
+  const handleNavigate = (tab: AppTab, targetSubTab?: string) => {
+    if (tab === 'pengaturan' && activeTab !== 'pengaturan') {
+      setPreviousTab(activeTab);
+    }
     setActiveTab(tab);
     setSubTab(targetSubTab);
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
+  const handleOpenQuickInput = (mode: QuickInputMode = 'activity') => {
+    setQuickInputMode(mode);
+    setQuickInputOpen(true);
+  };
+
+  const handleDismissOnboarding = () => {
+    setShowOnboarding(false);
+    try {
+      localStorage.setItem(ONBOARDING_STORAGE_KEY, '1');
+    } catch {
+      // Ignore storage quota errors
+    }
+  };
+
+  const handleReplayOnboarding = () => {
+    setShowOnboarding(true);
+    try {
+      localStorage.removeItem(ONBOARDING_STORAGE_KEY);
+    } catch {
+      // Ignore storage quota errors
+    }
+    handleNavigate('beranda');
+  };
+
   return (
     <div className="min-h-screen bg-slate-50 dark:bg-[#0B1120] text-slate-900 dark:text-slate-100 flex">
-      {/* Desktop Left Sidebar */}
+      {/* Desktop Left Sidebar — 5 Simple Main Menus */}
       <aside className="hidden lg:flex lg:flex-col lg:w-64 lg:fixed lg:inset-y-0 border-r border-slate-200 dark:border-slate-800/90 bg-white dark:bg-[#0E1629] z-30">
         <div className="h-16 px-5 flex items-center gap-2.5 border-b border-slate-100 dark:border-slate-800/80">
           <div className="w-8 h-8 rounded-lg bg-slate-900 dark:bg-teal-500/15 border border-slate-800 dark:border-teal-500/30 flex items-center justify-center shrink-0">
@@ -82,7 +125,18 @@ const LifeOSShell: React.FC = () => {
           </span>
         </div>
 
-        <nav className="flex-1 px-3 py-5 space-y-1">
+        <div className="px-3 pt-4 pb-2">
+          <button
+            type="button"
+            onClick={() => handleOpenQuickInput('activity')}
+            className="w-full min-h-[44px] rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs font-semibold inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
+          >
+            <Plus className="w-4 h-4" />
+            Catat Aktivitas
+          </button>
+        </div>
+
+        <nav aria-label="Menu Utama" className="flex-1 px-3 py-2 space-y-1">
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const active = activeTab === item.id;
@@ -91,7 +145,7 @@ const LifeOSShell: React.FC = () => {
                 key={item.id}
                 type="button"
                 onClick={() => handleNavigate(item.id)}
-                className={`w-full flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium transition-colors cursor-pointer ${
+                className={`w-full min-h-[44px] flex items-center justify-between gap-3 px-3.5 rounded-xl text-sm font-medium transition-colors cursor-pointer ${
                   active
                     ? 'bg-teal-600/10 text-teal-700 dark:bg-teal-500/15 dark:text-teal-300'
                     : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800/60 hover:text-slate-900 dark:hover:text-white'
@@ -101,8 +155,11 @@ const LifeOSShell: React.FC = () => {
                   <Icon className="w-4 h-4 shrink-0" />
                   <span className="whitespace-nowrap">{item.label}</span>
                 </span>
-                {item.id === 'analytics' && activeAlertsCount > 0 && (
-                  <span className="font-mono text-[11px] font-semibold text-amber-600 dark:text-amber-400">
+                {item.id === 'perkembangan' && activeAlertsCount > 0 && (
+                  <span
+                    aria-label={`${activeAlertsCount} peringatan aktif`}
+                    className="font-mono tabular-nums text-[11px] font-semibold text-amber-600 dark:text-amber-400"
+                  >
                     {activeAlertsCount}
                   </span>
                 )}
@@ -111,12 +168,12 @@ const LifeOSShell: React.FC = () => {
           })}
         </nav>
 
-        <div className="p-3 border-t border-slate-100 dark:border-slate-800/80 space-y-2">
+        <div className="p-3 border-t border-slate-100 dark:border-slate-800/80">
           <button
             type="button"
-            onClick={() => handleNavigate('settings')}
-            className={`w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium transition-colors cursor-pointer ${
-              activeTab === 'settings'
+            onClick={() => handleNavigate('pengaturan')}
+            className={`w-full min-h-[48px] flex items-center gap-3 px-3.5 py-2 rounded-xl text-sm font-medium transition-colors cursor-pointer ${
+              activeTab === 'pengaturan'
                 ? 'bg-teal-600/10 text-teal-700 dark:bg-teal-500/15 dark:text-teal-300'
                 : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800/60'
             }`}
@@ -127,7 +184,7 @@ const LifeOSShell: React.FC = () => {
                 {state.profile.displayName}
               </p>
               <p className="text-[11px] text-slate-500 truncate">
-                {authUser ? 'Cloud Sync Aktif' : 'Profil & Pengaturan'}
+                {authUser ? 'Sinkronisasi Cloud Aktif' : 'Profil & Pengaturan'}
               </p>
             </div>
           </button>
@@ -136,33 +193,44 @@ const LifeOSShell: React.FC = () => {
 
       {/* Main Content Area */}
       <div className="flex-1 lg:pl-64 flex flex-col min-w-0">
-        {/* Compact Top Bar (Mobile <= 52px to stay well under 15% sticky cap with bottom bar) */}
-        <header className="sticky top-0 z-30 h-13 sm:h-14 border-b border-slate-200/80 dark:border-slate-800/80 bg-white/90 dark:bg-[#0B1120]/90 backdrop-blur-md px-4 lg:px-8 flex items-center justify-between gap-4">
+        {/* Compact Sticky Top Bar (<= 56px to respect <= 15% mobile sticky cap with bottom nav) */}
+        <header className="sticky top-0 z-30 h-14 border-b border-slate-200/80 dark:border-slate-800/80 bg-white/95 dark:bg-[#0B1120]/95 backdrop-blur-md px-3 sm:px-6 lg:px-8 flex items-center justify-between gap-2">
           <div className="flex items-center gap-2 min-w-0">
             <Compass className="w-4 h-4 text-teal-500 lg:hidden shrink-0" />
-            <span className="font-display text-sm font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap lg:hidden">
-              PERSONAL LIFE OS
+            <span className="font-display text-xs sm:text-sm font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap lg:hidden">
+              LIFE OS
             </span>
             <span className="hidden lg:inline text-xs text-slate-500 dark:text-slate-400 truncate">
-              Your Life. Your Direction. Your Intelligence.
+              Asisten Kehidupan Pribadi · {formatPeriodLabel(state.activePeriod)}
             </span>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            {/* Persistent Quick Input CTA */}
+            <button
+              type="button"
+              onClick={() => handleOpenQuickInput('activity')}
+              className="min-h-[40px] px-3 sm:px-3.5 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+            >
+              <Plus className="w-3.5 h-3.5 shrink-0" />
+              <span className="sm:hidden">Catat</span>
+              <span className="hidden sm:inline">Catat Aktivitas</span>
+            </button>
+
             <select
-              aria-label="Pilih Periode Bulan"
+              aria-label="Pilih Bulan"
               value={state.activePeriod}
               onChange={(e) => setActivePeriod(e.target.value)}
-              className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 px-2.5 py-1.5 text-xs font-mono text-slate-800 dark:text-slate-200 cursor-pointer"
+              className="min-h-[40px] max-w-[118px] sm:max-w-none rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 px-2 sm:px-2.5 text-xs text-slate-800 dark:text-slate-200 cursor-pointer"
             >
               {PERIOD_OPTIONS.map((p) => (
                 <option key={p} value={p}>
-                  {p}
+                  {formatPeriodLabel(p)}
                 </option>
               ))}
             </select>
 
-            <div className="hidden sm:block">
+            <div className="hidden md:block">
               <PWAInstallButton compact />
             </div>
 
@@ -170,7 +238,7 @@ const LifeOSShell: React.FC = () => {
               type="button"
               onClick={toggleTheme}
               aria-label="Ganti tema gelap atau terang"
-              className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+              className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
             >
               {state.profile.theme === 'dark' ? (
                 <Sun className="w-4 h-4" />
@@ -181,11 +249,11 @@ const LifeOSShell: React.FC = () => {
 
             <button
               type="button"
-              onClick={() => handleNavigate('settings')}
+              onClick={() => handleNavigate('pengaturan')}
               aria-label="Profil dan Pengaturan"
-              className={`lg:hidden min-h-[38px] min-w-[38px] flex items-center justify-center rounded-lg border cursor-pointer ${
-                activeTab === 'settings'
-                  ? 'border-teal-500 text-teal-600 dark:text-teal-400'
+              className={`lg:hidden min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl border cursor-pointer ${
+                activeTab === 'pengaturan'
+                  ? 'border-teal-500 text-teal-600 dark:text-teal-400 bg-teal-500/10'
                   : 'border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300'
               }`}
             >
@@ -195,17 +263,36 @@ const LifeOSShell: React.FC = () => {
         </header>
 
         {/* Scrollable Workspace */}
-        <main className="flex-1 w-full max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6 pb-24 lg:pb-10">
-          {activeTab === 'home' && <HomeView onNavigate={handleNavigate} />}
-          {activeTab === 'goals' && <LifeGoalsView initialSubTab={subTab} />}
-          {activeTab === 'daily' && <DailyLogView initialSubTab={subTab} />}
-          {activeTab === 'analytics' && <AnalyticsView initialSubTab={subTab} />}
+        <main className="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 py-5 sm:py-6 pb-24 lg:pb-10">
+          {activeTab === 'beranda' && (
+            <HomeView
+              showOnboarding={showOnboarding}
+              onDismissOnboarding={handleDismissOnboarding}
+              onNavigate={handleNavigate}
+              onOpenQuickInput={handleOpenQuickInput}
+            />
+          )}
+          {activeTab === 'aktivitas' && (
+            <DailyLogView
+              initialSubTab={subTab}
+              onOpenQuickInput={() => handleOpenQuickInput('activity')}
+            />
+          )}
+          {activeTab === 'perkembangan' && <ProgressView initialSubTab={subTab} />}
+          {activeTab === 'keuangan' && (
+            <FinanceView onOpenQuickFinance={() => handleOpenQuickInput('finance')} />
+          )}
           {activeTab === 'advisor' && <AIAdvisorView />}
-          {activeTab === 'settings' && <SettingsView />}
+          {activeTab === 'pengaturan' && (
+            <SettingsView
+              onBack={() => handleNavigate(previousTab)}
+              onReplayOnboarding={handleReplayOnboarding}
+            />
+          )}
         </main>
       </div>
 
-      {/* Mobile Fixed Bottom Navigation Bar (5 Primary Sections, One-Handed Ergonomics) */}
+      {/* Mobile Fixed Bottom Navigation — 5 Thumb-Friendly Items (>= 48px target height) */}
       <nav
         aria-label="Navigasi Utama"
         className="lg:hidden fixed bottom-0 left-0 right-0 z-40 border-t border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-[#0E1629]/95 backdrop-blur-md pb-safe"
@@ -219,7 +306,7 @@ const LifeOSShell: React.FC = () => {
                 key={item.id}
                 type="button"
                 onClick={() => handleNavigate(item.id)}
-                className={`min-h-[48px] flex flex-col items-center justify-center gap-0.5 transition-colors cursor-pointer ${
+                className={`relative min-h-[48px] flex flex-col items-center justify-center gap-0.5 transition-colors cursor-pointer ${
                   active
                     ? 'text-teal-600 dark:text-teal-400'
                     : 'text-slate-500 dark:text-slate-400'
@@ -229,15 +316,32 @@ const LifeOSShell: React.FC = () => {
                 <span className="text-[10px] font-medium tracking-tight leading-none whitespace-nowrap">
                   {item.mobileLabel}
                 </span>
+                {item.id === 'perkembangan' && activeAlertsCount > 0 && (
+                  <span
+                    aria-hidden="true"
+                    className="absolute top-1.5 right-3 w-1.5 h-1.5 rounded-full bg-amber-500"
+                  />
+                )}
               </button>
             );
           })}
         </div>
       </nav>
 
-      {/* Toast Feedback */}
+      {/* Sub-30-Second Quick Input Sheet (Activity & Finance) */}
+      <QuickInputSheet
+        open={quickInputOpen}
+        initialMode={quickInputMode}
+        onClose={() => setQuickInputOpen(false)}
+      />
+
+      {/* Accessible Toast Feedback */}
       {toast && (
-        <div className="fixed top-16 right-4 z-50 max-w-sm rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-lg px-4 py-3 flex items-start gap-3">
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed top-16 right-4 z-50 max-w-sm rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-lg px-4 py-3 flex items-start gap-3"
+        >
           <p
             className={`text-xs font-medium leading-relaxed ${
               toast.type === 'error'
@@ -252,7 +356,8 @@ const LifeOSShell: React.FC = () => {
           <button
             type="button"
             onClick={clearToast}
-            className="text-slate-400 hover:text-slate-600 cursor-pointer shrink-0"
+            aria-label="Tutup notifikasi"
+            className="text-slate-400 hover:text-slate-600 cursor-pointer shrink-0 p-1"
           >
             <X className="w-3.5 h-3.5" />
           </button>

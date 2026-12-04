@@ -1,8 +1,10 @@
-import React, { useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   CheckCircle2,
   Compass,
+  FileText,
   Loader2,
+  MessageSquare,
   PlusCircle,
   Send,
   ShieldCheck,
@@ -10,7 +12,37 @@ import {
   Sparkles,
 } from 'lucide-react';
 import { useLifeOS } from '../context/LifeOSContext';
+import { InfoTooltip, formatPeriodLabel } from '../components/UXHelpers';
 import type { AIRecommendation, AIRecommendationItem, AdvisorMode } from '../types/lifeos';
+
+type AdvisorTab = 'chat' | 'deep';
+
+const READY_QUESTIONS: Array<{ question: string; hint: string }> = [
+  {
+    question: 'Bagaimana kondisi kehidupan saya bulan ini?',
+    hint: 'Ringkasan menyeluruh dari semua aspek hidup Anda',
+  },
+  {
+    question: 'Apa yang perlu saya prioritaskan?',
+    hint: 'Fokus utama yang paling berdampak untuk minggu ini',
+  },
+  {
+    question: 'Bagaimana kondisi keuangan saya?',
+    hint: 'Cek arus kas, tabungan, dan dana darurat Anda',
+  },
+  {
+    question: 'Apakah kehidupan saya sudah seimbang?',
+    hint: 'Bandingkan perhatian di kesehatan, keluarga, dan karier',
+  },
+  {
+    question: 'Apa yang perlu saya perbaiki minggu ini?',
+    hint: 'Langkah kecil dan realistis agar kondisi membaik',
+  },
+  {
+    question: 'Apakah target 10 tahun saya masih realistis?',
+    hint: 'Selaraskan kebiasaan harian dengan arah jangka panjang',
+  },
+];
 
 const ADVISOR_MODES: Array<{
   mode: AdvisorMode;
@@ -19,57 +51,80 @@ const ADVISOR_MODES: Array<{
 }> = [
   {
     mode: 'monthly_review',
-    title: 'Monthly Life Review',
-    desc: 'Laporan terstruktur bulanan: kondisi menyeluruh, kemajuan, ketidakseimbangan, risiko, dan 3 prioritas.',
+    title: 'Tinjauan Bulanan Lengkap',
+    desc: 'Gambaran kondisi bulan ini, perkembangan baik, risiko, dan 3 prioritas berikutnya.',
   },
   {
     mode: 'life_balance',
-    title: 'Life Balance Analysis',
-    desc: 'Evaluasi Priority Gap, distribusi waktu jam/minggu, dan keseimbangan lintas 7 divisi.',
+    title: 'Cek Keseimbangan Hidup',
+    desc: 'Lihat aspek yang terlalu penuh atau justru kurang mendapat perhatian.',
   },
   {
     mode: 'goal_progress',
-    title: 'Goal Progress Analysis',
-    desc: 'Audit progres tujuan tahunan/kuartalan, tujuan tertunda, dan pembedaan faktor eksternal vs kendali pribadi.',
+    title: 'Evaluasi Target Utama',
+    desc: 'Ulas target yang berjalan lancar dan yang tertunda secara jujur.',
   },
   {
     mode: 'financial_scenario',
-    title: 'Financial Scenario Analysis',
-    desc: 'Pemodelan skenario tabungan, arus kas, dan trade-off berdasarkan asumsi yang Anda tentukan.',
+    title: 'Simulasi Keuangan',
+    desc: 'Lihat dampak perubahan pemasukan, pengeluaran, dan tabungan sesuai asumsi Anda.',
   },
   {
     mode: 'early_warning',
-    title: 'Life Early Warning',
-    desc: 'Tinjauan strategis atas peringatan dini aktif dan langkah pencegahan realistis.',
+    title: 'Tinjauan Peringatan Dini',
+    desc: 'Pahami pola peringatan yang muncul dan langkah pencegahan ringan.',
   },
   {
     mode: 'strategic_recommendations',
-    title: 'Strategic Recommendations',
-    desc: 'Rekomendasi konkret yang menjembatani aksi bulanan dengan arah hidup jangka panjang.',
+    title: 'Rekomendasi Langkah Prioritas',
+    desc: 'Hubungkan kebiasaan bulanan dengan rencana hidup jangka panjang.',
   },
   {
     mode: 'ten_year_review',
-    title: '10-Year Goal Review',
-    desc: 'Evaluasi keselarasan langkah saat ini terhadap visi 1, 3, 5, dan 10 tahun beserta nilai inti Anda.',
+    title: 'Tinjauan Visi 10 Tahun',
+    desc: 'Pastikan langkah hari ini tetap selaras dengan nilai hidup Anda.',
   },
 ];
 
-const QUICK_PROMPTS = [
-  'Berdasarkan data bulan ini, 3 penyesuaian paling realistis apa yang sebaiknya saya fokuskan?',
-  'Mengapa keseimbangan keluarga dan kesehatan saya tertekan meski karier meningkat?',
-  'Bantu saya merefleksikan tujuan yang tertunda tanpa menghakimi.',
-  'Analisis arus kas dan rasio tabungan saya — trade-off apa yang perlu saya pertimbangkan?',
-];
+function renderFormattedReply(content: string) {
+  const lines = content.split('\n');
+  return (
+    <div className="space-y-1.5">
+      {lines.map((rawLine, idx) => {
+        const line = rawLine.trim();
+        if (!line) return <div key={idx} className="h-1" />;
+        const isSectionHeading = /^[1-5]\.\s+/.test(line);
+        if (isSectionHeading) {
+          return (
+            <p
+              key={idx}
+              className="pt-2 first:pt-0 text-xs font-bold text-teal-700 dark:text-teal-300"
+            >
+              {line}
+            </p>
+          );
+        }
+        return (
+          <p key={idx} className="text-xs leading-relaxed text-slate-800 dark:text-slate-100">
+            {line}
+          </p>
+        );
+      })}
+    </div>
+  );
+}
 
 export const AIAdvisorView: React.FC = () => {
   const {
     state,
+    kpiEvaluation,
     runAdvisorAnalysis,
     sendAdvisorChat,
     adoptRecommendationToAction,
     showToast,
   } = useLifeOS();
 
+  const [activeSubTab, setActiveSubTab] = useState<AdvisorTab>('chat');
   const [selectedMode, setSelectedMode] = useState<AdvisorMode>('monthly_review');
   const [analyzing, setAnalyzing] = useState(false);
   const [activeReport, setActiveReport] = useState<AIRecommendation | null>(
@@ -77,16 +132,37 @@ export const AIAdvisorView: React.FC = () => {
   );
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  // User-defined financial scenario assumptions
+  // Financial scenario assumptions (user-controlled)
   const [incomeGrowthPct, setIncomeGrowthPct] = useState(8);
   const [expenseCutPct, setExpenseCutPct] = useState(5);
   const [expectedReturnPct, setExpectedReturnPct] = useState(7);
   const [horizonYears, setHorizonYears] = useState(5);
 
-  // Interactive chat state
+  // Chat state
   const [chatInput, setChatInput] = useState('');
   const [chatSending, setChatSending] = useState(false);
   const [adoptedKeys, setAdoptedKeys] = useState<Record<string, boolean>>({});
+  const chatBottomRef = useRef<HTMLDivElement | null>(null);
+
+  const periodLabel = useMemo(() => formatPeriodLabel(state.activePeriod), [state.activePeriod]);
+
+  const handleSendChat = async (text?: string) => {
+    const content = (text ?? chatInput).trim();
+    if (!content || chatSending) return;
+    setChatInput('');
+    setChatSending(true);
+    setErrorMsg(null);
+    const res = await sendAdvisorChat(content);
+    setChatSending(false);
+    if (!res.ok) {
+      setErrorMsg(res.error || 'Maaf, AI Advisor sedang tidak bisa dihubungi.');
+      showToast('error', res.error || 'Gagal menghubungi AI Advisor.');
+      return;
+    }
+    setTimeout(() => {
+      chatBottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    }, 80);
+  };
 
   const handleRunAnalysis = async (modeToRun: AdvisorMode) => {
     setSelectedMode(modeToRun);
@@ -99,33 +175,19 @@ export const AIAdvisorView: React.FC = () => {
             efisiensiPengeluaranPersen: expenseCutPct,
             asumsiImbalHasilInvestasiTahunanPersen: expectedReturnPct,
             horizonProyeksiTahun: horizonYears,
-            catatan: 'Simulasi asumsi pengguna, bukan jaminan finansial.',
+            catatan: 'Simulasi berdasarkan asumsi pengguna, bukan jaminan hasil.',
           }
         : undefined;
 
     const res = await runAdvisorAnalysis(modeToRun, assumptions);
     setAnalyzing(false);
     if (!res.ok || !res.recommendation) {
-      setErrorMsg(res.error || 'Gagal menjalankan analisis Gemini AI.');
-      showToast('error', res.error || 'Gagal menghubungi AI Advisor.');
+      setErrorMsg(res.error || 'Gagal membuat analisis dari AI Advisor.');
+      showToast('error', res.error || 'Gagal membuat analisis.');
       return;
     }
     setActiveReport(res.recommendation);
-    showToast('success', 'Laporan analisis berbasis bukti selesai dibuat.');
-  };
-
-  const handleSendChat = async (text?: string) => {
-    const content = (text ?? chatInput).trim();
-    if (!content || chatSending) return;
-    setChatInput('');
-    setChatSending(true);
-    setErrorMsg(null);
-    const res = await sendAdvisorChat(content);
-    setChatSending(false);
-    if (!res.ok) {
-      setErrorMsg(res.error || 'Gagal menghubungi AI Advisor.');
-      showToast('error', res.error || 'Gagal menghubungi AI Advisor.');
-    }
+    showToast('success', 'Analisis selesai disusun berdasarkan data Anda.');
   };
 
   const handleAdopt = (item: AIRecommendationItem, key: string) => {
@@ -133,412 +195,573 @@ export const AIAdvisorView: React.FC = () => {
     if (res.ok) {
       setAdoptedKeys((prev) => ({ ...prev, [key]: true }));
     } else {
-      showToast('error', res.error || 'Gagal menambahkan ke Action Planner.');
+      showToast('error', res.error || 'Gagal menambahkan ke Daftar Tindakan.');
     }
   };
 
   return (
-    <div className="space-y-6">
-      <div>
-        <p className="text-xs font-medium text-teal-600 dark:text-teal-400">
-          AI Strategic Life Advisor · Berbasis Bukti Data Aktual Anda
-        </p>
-        <h1 className="mt-1 text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
-          Penasihat Kehidupan Strategis
-        </h1>
-        <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
-          <ShieldCheck className="w-3.5 h-3.5 text-teal-500 shrink-0" />
-          Memisahkan Fakta, Asumsi, & Rekomendasi · Tidak pernah mengarang data atau mengubah catatan Anda tanpa persetujuan.
-        </p>
-      </div>
-
-      {/* 7 Structured Analysis Modes */}
-      <section className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
-        {ADVISOR_MODES.map((m) => {
-          const isSelected = selectedMode === m.mode;
-          return (
-            <button
-              key={m.mode}
-              type="button"
-              disabled={analyzing}
-              onClick={() => handleRunAnalysis(m.mode)}
-              className={`text-left rounded-2xl border p-4 transition-colors cursor-pointer disabled:opacity-60 ${
-                isSelected
-                  ? 'border-teal-500 bg-teal-500/8 dark:bg-teal-500/10'
-                  : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 hover:border-teal-500/50'
-              }`}
-            >
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-semibold text-slate-900 dark:text-white">
-                  {m.title}
-                </span>
-                {analyzing && isSelected ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin text-teal-500 shrink-0" />
-                ) : (
-                  <Sparkles className="w-3.5 h-3.5 text-teal-500 shrink-0" />
-                )}
-              </div>
-              <p className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
-                {m.desc}
-              </p>
-            </button>
-          );
-        })}
-      </section>
-
-      {/* Financial Scenario User-Defined Assumptions Panel */}
-      <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-5">
-        <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
-          <div className="flex items-center gap-2">
-            <Sliders className="w-4 h-4 text-teal-500" />
-            <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
-              Parameter Asumsi Financial Scenario (Kendali Pengguna)
-            </h2>
+    <div className="space-y-5">
+      {/* Header */}
+      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
+        <div>
+          <p className="text-xs font-medium text-teal-600 dark:text-teal-400">
+            Asisten Pribadi · {periodLabel}
+          </p>
+          <div className="flex items-center gap-2 mt-1">
+            <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
+              AI Advisor
+            </h1>
+            <InfoTooltip
+              label="Tentang AI Advisor"
+              explanation="AI Advisor membaca catatan kehidupan, keuangan, dan target Anda yang sudah tersimpan untuk memberi saran yang tenang dan realistis. AI tidak pernah mengarang data atau mengubah catatan tanpa izin Anda."
+            />
           </div>
+          <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
+            <ShieldCheck className="w-3.5 h-3.5 text-teal-500 shrink-0" />
+            Berdasarkan data Anda (Kelengkapan Data{' '}
+            <span className="font-mono tabular-nums font-medium text-slate-700 dark:text-slate-200">
+              {Math.round(kpiEvaluation.dataCoveragePercent)}%
+            </span>
+            ) · Kendali penuh tetap di tangan Anda.
+          </p>
+        </div>
+
+        {/* Clean 2-tab switch */}
+        <div className="inline-flex rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-1 self-start sm:self-auto">
           <button
             type="button"
-            disabled={analyzing}
-            onClick={() => handleRunAnalysis('financial_scenario')}
-            className="px-3.5 py-1.5 rounded-lg bg-teal-600 hover:bg-teal-700 disabled:opacity-50 text-white text-xs font-medium cursor-pointer"
+            onClick={() => setActiveSubTab('chat')}
+            className={`min-h-[40px] px-3.5 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
+              activeSubTab === 'chat'
+                ? 'bg-teal-600 text-white'
+                : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+            }`}
           >
-            {analyzing && selectedMode === 'financial_scenario'
-              ? 'Memodelkan...'
-              : 'Jalankan Simulasi Finansial'}
+            <MessageSquare className="w-3.5 h-3.5" />
+            Tanya AI Advisor
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveSubTab('deep')}
+            className={`min-h-[40px] px-3.5 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
+              activeSubTab === 'deep'
+                ? 'bg-teal-600 text-white'
+                : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+            }`}
+          >
+            <FileText className="w-3.5 h-3.5" />
+            Analisis & Simulasi
           </button>
         </div>
-
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 text-xs">
-          <div>
-            <div className="flex justify-between text-slate-500 mb-1">
-              <span>Pertumbuhan Pendapatan/Thn</span>
-              <span className="font-mono text-slate-900 dark:text-white">{incomeGrowthPct}%</span>
-            </div>
-            <input
-              type="range"
-              min={0}
-              max={30}
-              value={incomeGrowthPct}
-              onChange={(e) => setIncomeGrowthPct(Number(e.target.value))}
-              className="w-full accent-teal-600"
-            />
-          </div>
-          <div>
-            <div className="flex justify-between text-slate-500 mb-1">
-              <span>Efisiensi Pengeluaran</span>
-              <span className="font-mono text-slate-900 dark:text-white">{expenseCutPct}%</span>
-            </div>
-            <input
-              type="range"
-              min={0}
-              max={30}
-              value={expenseCutPct}
-              onChange={(e) => setExpenseCutPct(Number(e.target.value))}
-              className="w-full accent-teal-600"
-            />
-          </div>
-          <div>
-            <div className="flex justify-between text-slate-500 mb-1">
-              <span>Asumsi Imbal Hasil/Thn</span>
-              <span className="font-mono text-slate-900 dark:text-white">{expectedReturnPct}%</span>
-            </div>
-            <input
-              type="range"
-              min={2}
-              max={15}
-              value={expectedReturnPct}
-              onChange={(e) => setExpectedReturnPct(Number(e.target.value))}
-              className="w-full accent-teal-600"
-            />
-          </div>
-          <div>
-            <div className="flex justify-between text-slate-500 mb-1">
-              <span>Horizon Proyeksi</span>
-              <span className="font-mono text-slate-900 dark:text-white">{horizonYears} tahun</span>
-            </div>
-            <input
-              type="range"
-              min={1}
-              max={10}
-              value={horizonYears}
-              onChange={(e) => setHorizonYears(Number(e.target.value))}
-              className="w-full accent-teal-600"
-            />
-          </div>
-        </div>
-      </section>
+      </div>
 
       {errorMsg && (
-        <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-4 text-xs text-rose-700 dark:text-rose-300">
+        <div
+          role="alert"
+          className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-3.5 text-xs text-rose-700 dark:text-rose-300"
+        >
           {errorMsg}
         </div>
       )}
 
-      {/* Main Split: Structured Evidence-Based Report + Conversational Advisor */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-        {/* Structured Analysis Output */}
-        <section className="lg:col-span-7 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-5 sm:p-6 space-y-5">
-          {analyzing ? (
-            <div className="py-16 flex flex-col items-center justify-center text-center">
-              <Loader2 className="w-8 h-8 animate-spin text-teal-500 mb-3" />
-              <p className="text-sm font-medium text-slate-900 dark:text-white">
-                Menganalisis data kehidupan aktual Anda...
-              </p>
-              <p className="text-xs text-slate-500 mt-1">
-                Membaca KPI terukur, Life Balance, arus kas, tujuan, dan tren historis.
-              </p>
-            </div>
-          ) : !activeReport ? (
-            <div className="py-16 flex flex-col items-center justify-center text-center px-4">
-              <Compass className="w-9 h-9 text-teal-500/70 mb-3" />
-              <h3 className="text-base font-semibold text-slate-900 dark:text-white">
-                Pilih Mode Analisis di Atas
-              </h3>
-              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 max-w-md leading-relaxed">
-                AI Strategic Life Advisor akan menyusun laporan berbasis fakta data Anda lengkap dengan data pendukung, alasan, asumsi, tingkat keyakinan, dan opsi tindakan.
-              </p>
-              <button
-                type="button"
-                onClick={() => handleRunAnalysis('monthly_review')}
-                className="mt-4 px-4 py-2.5 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs font-medium cursor-pointer"
-              >
-                Mulai Monthly Life Review
-              </button>
-            </div>
-          ) : (
-            <>
-              <div className="border-b border-slate-100 dark:border-slate-800 pb-4">
-                <p className="text-xs text-slate-500">
-                  Tingkat Keyakinan:{' '}
-                  <strong className="text-teal-600 dark:text-teal-400">
-                    {activeReport.confidenceLevel === 'high'
-                      ? 'Tinggi'
-                      : activeReport.confidenceLevel === 'medium'
-                        ? 'Menengah'
-                        : 'Rendah (Data Terbatas)'}
-                  </strong>{' '}
-                  · {new Date(activeReport.createdAt).toLocaleString('id-ID')}
-                </p>
-                <h2 className="mt-1 text-lg font-bold text-slate-900 dark:text-white">
-                  {activeReport.title}
+      {/* TAB 1: NATURAL CONVERSATIONAL PERSONAL ASSISTANT */}
+      {activeSubTab === 'chat' && (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+          {/* Ready-to-use 6 Questions Panel */}
+          <aside className="lg:col-span-4 space-y-3">
+            <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-4 sm:p-5 space-y-3">
+              <div>
+                <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
+                  Pertanyaan Siap Pakai
                 </h2>
-                <p className="mt-2 text-sm text-slate-700 dark:text-slate-300 leading-relaxed">
-                  {activeReport.summary}
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  Ketuk salah satu pertanyaan di bawah untuk langsung mendapat panduan 5 bagian.
                 </p>
               </div>
-
-              {/* Facts vs Assumptions separation */}
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
-                {activeReport.facts.length > 0 && (
-                  <div className="space-y-1.5">
-                    <h3 className="font-semibold text-slate-900 dark:text-white">
-                      Fakta dari Data Tercatat
-                    </h3>
-                    <ul className="space-y-1 text-slate-600 dark:text-slate-300 list-disc pl-4">
-                      {activeReport.facts.map((f, i) => (
-                        <li key={i}>{f}</li>
-                      ))}
-                    </ul>
-                  </div>
-                )}
-                {activeReport.assumptions.length > 0 && (
-                  <div className="space-y-1.5">
-                    <h3 className="font-semibold text-slate-900 dark:text-white">
-                      Asumsi & Keterbatasan Data
-                    </h3>
-                    <ul className="space-y-1 text-slate-600 dark:text-slate-300 list-disc pl-4">
-                      {activeReport.assumptions.map((a, i) => (
-                        <li key={i}>{a}</li>
-                      ))}
-                    </ul>
-                  </div>
-                )}
-              </div>
-
-              {activeReport.reflectionQuestions && activeReport.reflectionQuestions.length > 0 && (
-                <div className="rounded-xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200/80 dark:border-slate-800 p-4 text-xs space-y-1.5">
-                  <h3 className="font-semibold text-slate-900 dark:text-white">
-                    Pertanyaan Refleksi untuk Anda
-                  </h3>
-                  <ul className="space-y-1 text-slate-600 dark:text-slate-300 list-disc pl-4">
-                    {activeReport.reflectionQuestions.map((q, i) => (
-                      <li key={i}>{q}</li>
-                    ))}
-                  </ul>
-                </div>
-              )}
-
-              {/* Evidence-based recommendations */}
-              <div className="space-y-3">
-                <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
-                  Rekomendasi Strategis Terprioritas
-                </h3>
-                {activeReport.items.map((item, idx) => {
-                  const adoptKey = `${activeReport.id}-${idx}`;
-                  const adopted = adoptedKeys[adoptKey];
-                  return (
-                    <div
-                      key={adoptKey}
-                      className="rounded-xl border border-slate-200 dark:border-slate-800 p-4 space-y-2 text-xs"
-                    >
-                      <div className="flex items-start justify-between gap-3">
-                        <h4 className="text-sm font-semibold text-slate-900 dark:text-white">
-                          0{idx + 1}. {item.title}
-                        </h4>
-                        <span className="font-mono text-[11px] text-teal-600 dark:text-teal-400 shrink-0">
-                          Keyakinan:{' '}
-                          {item.confidenceLevel === 'high'
-                            ? 'Tinggi'
-                            : item.confidenceLevel === 'low'
-                              ? 'Rendah'
-                              : 'Menengah'}
-                        </span>
-                      </div>
-                      <p className="text-slate-600 dark:text-slate-300">
-                        <strong className="text-slate-800 dark:text-slate-200">Data Pendukung:</strong>{' '}
-                        {item.supportingData}
-                      </p>
-                      <p className="text-slate-600 dark:text-slate-300">
-                        <strong className="text-slate-800 dark:text-slate-200">Alasan:</strong>{' '}
-                        {item.reasoning}
-                      </p>
-                      <p className="text-slate-500 dark:text-slate-400">
-                        <strong>Asumsi:</strong> {item.assumptions}
-                      </p>
-                      <div className="pt-2 border-t border-slate-100 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                        <p className="text-teal-700 dark:text-teal-300 font-medium">
-                          Aksi Disarankan: {item.suggestedAction}
-                        </p>
-                        <button
-                          type="button"
-                          disabled={adopted}
-                          onClick={() => handleAdopt(item, adoptKey)}
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-teal-500/40 text-teal-700 dark:text-teal-300 hover:bg-teal-500/10 disabled:opacity-60 text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer"
-                        >
-                          {adopted ? (
-                            <>
-                              <CheckCircle2 className="w-3.5 h-3.5" /> Masuk Action Planner
-                            </>
-                          ) : (
-                            <>
-                              <PlusCircle className="w-3.5 h-3.5" /> Adopsi ke Action Planner
-                            </>
-                          )}
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            </>
-          )}
-        </section>
-
-        {/* Interactive Conversational Advisor */}
-        <section className="lg:col-span-5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-5 flex flex-col h-[640px]">
-          <div className="pb-3 border-b border-slate-100 dark:border-slate-800">
-            <h2 className="text-base font-semibold text-slate-900 dark:text-white">
-              Diskusi Strategis dengan Advisor
-            </h2>
-            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Tanyakan evaluasi progres, skenario keputusan, atau refleksi bulanan Anda.
-            </p>
-          </div>
-
-          <div className="flex-1 overflow-y-auto py-4 space-y-3.5">
-            {state.chatHistory.length === 0 ? (
-              <div className="space-y-2.5">
-                <p className="text-xs text-slate-500">Contoh pertanyaan berbasis data Anda:</p>
-                {QUICK_PROMPTS.map((q, i) => (
+              <div className="space-y-2">
+                {READY_QUESTIONS.map((item, idx) => (
                   <button
-                    key={i}
+                    key={idx}
                     type="button"
-                    onClick={() => handleSendChat(q)}
-                    className="w-full text-left rounded-xl border border-slate-200 dark:border-slate-800 hover:border-teal-500/50 p-3 text-xs text-slate-700 dark:text-slate-300 transition-colors cursor-pointer"
+                    disabled={chatSending}
+                    onClick={() => handleSendChat(item.question)}
+                    className="w-full min-h-[48px] text-left rounded-xl border border-slate-200 dark:border-slate-800 hover:border-teal-500/60 hover:bg-teal-500/5 px-3.5 py-2.5 transition-colors cursor-pointer disabled:opacity-50"
                   >
-                    {q}
+                    <p className="text-xs font-semibold text-slate-900 dark:text-white leading-snug">
+                      {item.question}
+                    </p>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                      {item.hint}
+                    </p>
                   </button>
                 ))}
               </div>
-            ) : (
-              state.chatHistory.map((msg) => (
-                <div
-                  key={msg.id}
-                  className={`flex flex-col ${
-                    msg.role === 'user' ? 'items-end' : 'items-start'
-                  }`}
-                >
+            </div>
+          </aside>
+
+          {/* Main Assistant Conversation */}
+          <section className="lg:col-span-8 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-4 sm:p-5 flex flex-col min-h-[540px] max-h-[720px]">
+            <div className="pb-3 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2">
+              <div>
+                <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
+                  Percakapan dengan Asisten Kehidupan
+                </h2>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Jawaban disusun rapi: Kondisi saat ini · Temuan penting · Risiko · Rekomendasi · Prioritas berikutnya
+                </p>
+              </div>
+            </div>
+
+            <div className="flex-1 overflow-y-auto py-4 space-y-4">
+              {state.chatHistory.length === 0 ? (
+                <div className="py-10 px-4 text-center max-w-md mx-auto">
+                  <div className="w-11 h-11 rounded-2xl bg-teal-500/10 border border-teal-500/20 flex items-center justify-center mx-auto mb-3">
+                    <Sparkles className="w-5 h-5 text-teal-600 dark:text-teal-400" />
+                  </div>
+                  <h3 className="text-base font-semibold text-slate-900 dark:text-white">
+                    Halo, {state.profile.displayName}
+                  </h3>
+                  <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+                    Anda bisa memilih salah satu pertanyaan siap pakai di samping, atau tulis apa pun yang sedang Anda pikirkan soal kesehatan, keluarga, pekerjaan, dan keuangan Anda.
+                  </p>
+                </div>
+              ) : (
+                state.chatHistory.map((msg) => (
                   <div
-                    className={`max-w-[92%] rounded-2xl px-4 py-3 text-xs leading-relaxed whitespace-pre-wrap ${
-                      msg.role === 'user'
-                        ? 'bg-teal-600 text-white'
-                        : 'bg-slate-100 dark:bg-slate-800/90 text-slate-800 dark:text-slate-100'
+                    key={msg.id}
+                    className={`flex flex-col ${
+                      msg.role === 'user' ? 'items-end' : 'items-start'
                     }`}
                   >
-                    {msg.content}
-                  </div>
-                  {msg.structuredItems && msg.structuredItems.length > 0 && (
-                    <div className="mt-2 space-y-2 w-full">
-                      {msg.structuredItems.map((si, idx) => {
-                        const k = `${msg.id}-${idx}`;
-                        return (
-                          <div
-                            key={k}
-                            className="rounded-xl border border-slate-200 dark:border-slate-700 p-3 text-[11px] space-y-1"
-                          >
-                            <p className="font-semibold text-slate-900 dark:text-white">
-                              {si.title}
-                            </p>
-                            <p className="text-slate-500">Bukti: {si.supportingData}</p>
-                            <button
-                              type="button"
-                              disabled={adoptedKeys[k]}
-                              onClick={() => handleAdopt(si, k)}
-                              className="mt-1 inline-flex items-center gap-1 text-teal-600 dark:text-teal-400 font-medium hover:underline cursor-pointer"
-                            >
-                              <PlusCircle className="w-3 h-3" />
-                              {adoptedKeys[k] ? 'Ditambahkan ke Action Planner' : 'Simpan sebagai Aksi'}
-                            </button>
-                          </div>
-                        );
-                      })}
+                    <div
+                      className={`max-w-[94%] sm:max-w-[88%] rounded-2xl px-4 py-3 ${
+                        msg.role === 'user'
+                          ? 'bg-teal-600 text-white text-xs leading-relaxed'
+                          : 'bg-slate-50 dark:bg-slate-800/80 border border-slate-200/80 dark:border-slate-700/80'
+                      }`}
+                    >
+                      {msg.role === 'user' ? msg.content : renderFormattedReply(msg.content)}
                     </div>
-                  )}
-                </div>
-              ))
-            )}
-            {chatSending && (
-              <div className="flex items-center gap-2 text-xs text-slate-500">
-                <Loader2 className="w-3.5 h-3.5 animate-spin text-teal-500" />
-                Menyusun analisis berbasis data...
-              </div>
-            )}
-          </div>
 
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              handleSendChat();
-            }}
-            className="pt-3 border-t border-slate-100 dark:border-slate-800 flex items-center gap-2"
-          >
-            <input
-              type="text"
-              value={chatInput}
-              onChange={(e) => setChatInput(e.target.value)}
-              placeholder="Tulis pertanyaan strategis Anda..."
-              className="flex-1 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3.5 py-2.5 text-xs text-slate-900 dark:text-white"
-            />
-            <button
-              type="submit"
-              disabled={chatSending || !chatInput.trim()}
-              className="p-2.5 rounded-xl bg-teal-600 hover:bg-teal-700 disabled:opacity-40 text-white cursor-pointer"
-              aria-label="Kirim pesan"
+                    {msg.structuredItems && msg.structuredItems.length > 0 && (
+                      <div className="mt-2.5 space-y-2 w-full max-w-[94%] sm:max-w-[88%]">
+                        <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                          Ingin menjadikan saran ini bagian dari Daftar Tindakan Anda?
+                        </p>
+                        {msg.structuredItems.map((si, idx) => {
+                          const k = `${msg.id}-${idx}`;
+                          const adopted = adoptedKeys[k];
+                          return (
+                            <div
+                              key={k}
+                              className="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900/80 p-3.5 text-xs space-y-1.5"
+                            >
+                              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                                <p className="font-semibold text-slate-900 dark:text-white">
+                                  {si.title}
+                                </p>
+                                <button
+                                  type="button"
+                                  disabled={adopted}
+                                  onClick={() => handleAdopt(si, k)}
+                                  className="min-h-[36px] inline-flex items-center justify-center gap-1.5 px-3 rounded-lg border border-teal-500/40 text-teal-700 dark:text-teal-300 hover:bg-teal-500/10 disabled:opacity-60 text-xs font-medium shrink-0 cursor-pointer"
+                                >
+                                  {adopted ? (
+                                    <>
+                                      <CheckCircle2 className="w-3.5 h-3.5" /> Sudah di Daftar Tindakan
+                                    </>
+                                  ) : (
+                                    <>
+                                      <PlusCircle className="w-3.5 h-3.5" /> Tambah ke Daftar Tindakan
+                                    </>
+                                  )}
+                                </button>
+                              </div>
+                              <p className="text-[11px] text-slate-600 dark:text-slate-300">
+                                <span className="font-medium text-slate-800 dark:text-slate-200">
+                                  Langkah:
+                                </span>{' '}
+                                {si.suggestedAction}
+                              </p>
+                              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                                <span className="font-medium">Dasar data:</span> {si.supportingData}
+                              </p>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                ))
+              )}
+
+              {chatSending && (
+                <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400 py-2">
+                  <Loader2 className="w-4 h-4 animate-spin text-teal-500" />
+                  Sedang membaca catatan Anda dan menyusun saran...
+                </div>
+              )}
+              <div ref={chatBottomRef} />
+            </div>
+
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                handleSendChat();
+              }}
+              className="pt-3 border-t border-slate-100 dark:border-slate-800 flex items-center gap-2"
             >
-              <Send className="w-4 h-4" />
-            </button>
-          </form>
-        </section>
-      </div>
+              <input
+                type="text"
+                value={chatInput}
+                onChange={(e) => setChatInput(e.target.value)}
+                placeholder="Tulis pertanyaan Anda, mis. 'Apa yang paling perlu saya jaga bulan ini?'"
+                className="flex-1 min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3.5 text-xs text-slate-900 dark:text-white"
+              />
+              <button
+                type="submit"
+                disabled={chatSending || !chatInput.trim()}
+                className="min-h-[44px] min-w-[44px] px-4 rounded-xl bg-teal-600 hover:bg-teal-700 disabled:opacity-40 text-white text-xs font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                aria-label="Kirim pertanyaan"
+              >
+                <Send className="w-4 h-4" />
+                <span className="hidden sm:inline">Kirim</span>
+              </button>
+            </form>
+          </section>
+        </div>
+      )}
+
+      {/* TAB 2: DEEP STRUCTURED ANALYSIS & FINANCIAL SCENARIO SIMULATOR */}
+      {activeSubTab === 'deep' && (
+        <div className="space-y-5">
+          {/* 7 Modes Grid */}
+          <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+            {ADVISOR_MODES.map((m) => {
+              const isSelected = selectedMode === m.mode;
+              return (
+                <button
+                  key={m.mode}
+                  type="button"
+                  disabled={analyzing}
+                  onClick={() => handleRunAnalysis(m.mode)}
+                  className={`min-h-[88px] text-left rounded-2xl border p-4 transition-colors cursor-pointer disabled:opacity-60 ${
+                    isSelected
+                      ? 'border-teal-500 bg-teal-500/8 dark:bg-teal-500/10'
+                      : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 hover:border-teal-500/50'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-slate-900 dark:text-white">
+                      {m.title}
+                    </span>
+                    {analyzing && isSelected ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin text-teal-500 shrink-0" />
+                    ) : (
+                      <Sparkles className="w-3.5 h-3.5 text-teal-500 shrink-0" />
+                    )}
+                  </div>
+                  <p className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                    {m.desc}
+                  </p>
+                </button>
+              );
+            })}
+          </section>
+
+          {/* Financial Scenario Controls */}
+          <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-5">
+            <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
+              <div className="flex items-center gap-2">
+                <Sliders className="w-4 h-4 text-teal-500" />
+                <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
+                  Atur Asumsi Simulasi Keuangan
+                </h2>
+                <InfoTooltip
+                  label="Asumsi Simulasi"
+                  explanation="Geser angka di bawah untuk melihat perkiraan dampak terhadap tabungan Anda. Ini adalah simulasi berdasarkan pilihan Anda, bukan jaminan hasil."
+                />
+              </div>
+              <button
+                type="button"
+                disabled={analyzing}
+                onClick={() => handleRunAnalysis('financial_scenario')}
+                className="min-h-[42px] px-4 rounded-xl bg-teal-600 hover:bg-teal-700 disabled:opacity-50 text-white text-xs font-medium cursor-pointer"
+              >
+                {analyzing && selectedMode === 'financial_scenario'
+                  ? 'Menghitung simulasi...'
+                  : 'Jalankan Simulasi Keuangan'}
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 text-xs">
+              <div>
+                <div className="flex justify-between text-slate-500 mb-1.5">
+                  <span>Kenaikan Pemasukan/Thn</span>
+                  <span className="font-mono tabular-nums font-medium text-slate-900 dark:text-white">
+                    {incomeGrowthPct}%
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={30}
+                  value={incomeGrowthPct}
+                  onChange={(e) => setIncomeGrowthPct(Number(e.target.value))}
+                  className="w-full accent-teal-600"
+                />
+              </div>
+              <div>
+                <div className="flex justify-between text-slate-500 mb-1.5">
+                  <span>Hemat Pengeluaran</span>
+                  <span className="font-mono tabular-nums font-medium text-slate-900 dark:text-white">
+                    {expenseCutPct}%
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={30}
+                  value={expenseCutPct}
+                  onChange={(e) => setExpenseCutPct(Number(e.target.value))}
+                  className="w-full accent-teal-600"
+                />
+              </div>
+              <div>
+                <div className="flex justify-between text-slate-500 mb-1.5">
+                  <span>Perkiraan Hasil Tabungan/Thn</span>
+                  <span className="font-mono tabular-nums font-medium text-slate-900 dark:text-white">
+                    {expectedReturnPct}%
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={2}
+                  max={15}
+                  value={expectedReturnPct}
+                  onChange={(e) => setExpectedReturnPct(Number(e.target.value))}
+                  className="w-full accent-teal-600"
+                />
+              </div>
+              <div>
+                <div className="flex justify-between text-slate-500 mb-1.5">
+                  <span>Jangka Waktu</span>
+                  <span className="font-mono tabular-nums font-medium text-slate-900 dark:text-white">
+                    {horizonYears} tahun
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={1}
+                  max={10}
+                  value={horizonYears}
+                  onChange={(e) => setHorizonYears(Number(e.target.value))}
+                  className="w-full accent-teal-600"
+                />
+              </div>
+            </div>
+          </section>
+
+          {/* 5-Section Structured Report Output */}
+          <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-5 sm:p-6 space-y-5">
+            {analyzing ? (
+              <div className="py-14 flex flex-col items-center justify-center text-center">
+                <Loader2 className="w-8 h-8 animate-spin text-teal-500 mb-3" />
+                <p className="text-sm font-medium text-slate-900 dark:text-white">
+                  Menyusun laporan berdasarkan data Anda...
+                </p>
+                <p className="text-xs text-slate-500 mt-1">
+                  Membaca skor kehidupan, keseimbangan, arus kas, dan target aktif.
+                </p>
+              </div>
+            ) : !activeReport ? (
+              <div className="py-12 flex flex-col items-center justify-center text-center px-4">
+                <Compass className="w-9 h-9 text-teal-500/70 mb-3" />
+                <h3 className="text-base font-semibold text-slate-900 dark:text-white">
+                  Pilih Salah Satu Analisis di Atas
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 max-w-md leading-relaxed">
+                  Laporan akan disusun secara runtut dalam 5 bagian: Kondisi saat ini, Temuan penting, Risiko yang perlu diperhatikan, Rekomendasi tindakan, dan Prioritas berikutnya.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => handleRunAnalysis('monthly_review')}
+                  className="mt-4 min-h-[44px] px-4 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs font-medium cursor-pointer"
+                >
+                  Buat Tinjauan Bulanan Sekarang
+                </button>
+              </div>
+            ) : (
+              <>
+                {/* 1. Kondisi saat ini */}
+                <div className="border-b border-slate-100 dark:border-slate-800 pb-4">
+                  <p className="text-xs text-slate-500">
+                    Tingkat Keyakinan Data:{' '}
+                    <strong className="text-teal-600 dark:text-teal-400">
+                      {activeReport.confidenceLevel === 'high'
+                        ? 'Tinggi'
+                        : activeReport.confidenceLevel === 'medium'
+                          ? 'Menengah'
+                          : 'Rendah (Data Masih Terbatas)'}
+                    </strong>{' '}
+                    · {new Date(activeReport.createdAt).toLocaleString('id-ID')}
+                  </p>
+                  <h2 className="mt-1 text-lg font-bold text-slate-900 dark:text-white">
+                    {activeReport.title}
+                  </h2>
+                  <p className="mt-3 text-xs font-semibold text-teal-700 dark:text-teal-300">
+                    1. Kondisi saat ini
+                  </p>
+                  <p className="mt-1 text-sm text-slate-700 dark:text-slate-300 leading-relaxed">
+                    {activeReport.summary}
+                  </p>
+                </div>
+
+                {/* 2. Temuan penting & 3. Risiko yang perlu diperhatikan */}
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-5 text-xs">
+                  <div className="space-y-2">
+                    <h3 className="font-semibold text-teal-700 dark:text-teal-300">
+                      2. Temuan penting
+                    </h3>
+                    {activeReport.facts.length > 0 ? (
+                      <ul className="space-y-1.5 text-slate-600 dark:text-slate-300 list-disc pl-4">
+                        {activeReport.facts.map((f, i) => (
+                          <li key={i}>{f}</li>
+                        ))}
+                      </ul>
+                    ) : (
+                      <p className="text-slate-500">Belum ada temuan tambahan dari data saat ini.</p>
+                    )}
+                  </div>
+
+                  <div className="space-y-2">
+                    <h3 className="font-semibold text-amber-700 dark:text-amber-300">
+                      3. Risiko yang perlu diperhatikan
+                    </h3>
+                    {activeReport.risks && activeReport.risks.length > 0 ? (
+                      <ul className="space-y-1.5 text-slate-600 dark:text-slate-300 list-disc pl-4">
+                        {activeReport.risks.map((r, i) => (
+                          <li key={i}>{r}</li>
+                        ))}
+                      </ul>
+                    ) : (
+                      <p className="text-slate-500">
+                        Tidak ada risiko besar yang menonjol pada data saat ini.
+                      </p>
+                    )}
+
+                    {activeReport.assumptions.length > 0 && (
+                      <div className="pt-2 border-t border-slate-100 dark:border-slate-800">
+                        <p className="font-medium text-slate-700 dark:text-slate-200 mb-1">
+                          Asumsi & Batasan Data:
+                        </p>
+                        <ul className="space-y-1 text-slate-500 dark:text-slate-400 list-disc pl-4">
+                          {activeReport.assumptions.map((a, i) => (
+                            <li key={i}>{a}</li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {/* 4. Rekomendasi tindakan */}
+                <div className="space-y-3">
+                  <h3 className="text-xs font-semibold text-teal-700 dark:text-teal-300">
+                    4. Rekomendasi tindakan
+                  </h3>
+                  {activeReport.items.map((item, idx) => {
+                    const adoptKey = `${activeReport.id}-${idx}`;
+                    const adopted = adoptedKeys[adoptKey];
+                    return (
+                      <div
+                        key={adoptKey}
+                        className="rounded-xl border border-slate-200 dark:border-slate-800 p-4 space-y-2 text-xs"
+                      >
+                        <div className="flex items-start justify-between gap-3">
+                          <h4 className="text-sm font-semibold text-slate-900 dark:text-white">
+                            {idx + 1}. {item.title}
+                          </h4>
+                          <span className="font-mono text-[11px] text-teal-600 dark:text-teal-400 shrink-0">
+                            Keyakinan:{' '}
+                            {item.confidenceLevel === 'high'
+                              ? 'Tinggi'
+                              : item.confidenceLevel === 'low'
+                                ? 'Rendah'
+                                : 'Menengah'}
+                          </span>
+                        </div>
+                        <p className="text-slate-600 dark:text-slate-300">
+                          <strong className="text-slate-800 dark:text-slate-200">
+                            Dasar data:
+                          </strong>{' '}
+                          {item.supportingData}
+                        </p>
+                        <p className="text-slate-600 dark:text-slate-300">
+                          <strong className="text-slate-800 dark:text-slate-200">Mengapa penting:</strong>{' '}
+                          {item.reasoning}
+                        </p>
+                        <p className="text-slate-500 dark:text-slate-400">
+                          <strong>Asumsi:</strong> {item.assumptions}
+                        </p>
+                        <div className="pt-2.5 border-t border-slate-100 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                          <p className="text-teal-700 dark:text-teal-300 font-medium">
+                            Langkah disarankan: {item.suggestedAction}
+                          </p>
+                          <button
+                            type="button"
+                            disabled={adopted}
+                            onClick={() => handleAdopt(item, adoptKey)}
+                            className="min-h-[40px] inline-flex items-center justify-center gap-1.5 px-3.5 rounded-xl border border-teal-500/40 text-teal-700 dark:text-teal-300 hover:bg-teal-500/10 disabled:opacity-60 text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer"
+                          >
+                            {adopted ? (
+                              <>
+                                <CheckCircle2 className="w-3.5 h-3.5" /> Masuk Daftar Tindakan
+                              </>
+                            ) : (
+                              <>
+                                <PlusCircle className="w-3.5 h-3.5" /> Tambah ke Daftar Tindakan
+                              </>
+                            )}
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {/* 5. Prioritas berikutnya */}
+                {activeReport.items.length > 0 && (
+                  <div className="rounded-xl border border-teal-500/30 bg-teal-500/8 dark:bg-teal-500/10 p-4 space-y-1.5">
+                    <h3 className="text-xs font-semibold text-teal-700 dark:text-teal-300">
+                      5. Prioritas berikutnya
+                    </h3>
+                    <p className="text-sm font-semibold text-slate-900 dark:text-white">
+                      {activeReport.items[0].title}
+                    </p>
+                    <p className="text-xs text-slate-600 dark:text-slate-300">
+                      Mulai dari langkah ini terlebih dahulu: {activeReport.items[0].suggestedAction}
+                    </p>
+                  </div>
+                )}
+
+                {activeReport.reflectionQuestions && activeReport.reflectionQuestions.length > 0 && (
+                  <div className="rounded-xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200/80 dark:border-slate-800 p-4 text-xs space-y-1.5">
+                    <h3 className="font-semibold text-slate-900 dark:text-white">
+                      Pertanyaan Refleksi untuk Anda
+                    </h3>
+                    <ul className="space-y-1 text-slate-600 dark:text-slate-300 list-disc pl-4">
+                      {activeReport.reflectionQuestions.map((q, i) => (
+                        <li key={i}>{q}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+              </>
+            )}
+          </section>
+        </div>
+      )}
     </div>
   );
 };

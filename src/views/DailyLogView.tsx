@@ -1,59 +1,62 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   Camera,
+  CheckCircle2,
+  Circle,
   Plus,
+  Search,
+  Star,
   Trash2,
-  TrendingDown,
-  TrendingUp,
-  Wallet,
   Zap,
 } from 'lucide-react';
-import {
-  Bar,
-  BarChart,
-  CartesianGrid,
-  ResponsiveContainer,
-  Tooltip,
-  XAxis,
-  YAxis,
-} from 'recharts';
 import { useLifeOS } from '../context/LifeOSContext';
 import { DIVISION_META, QUICK_LOG_TEMPLATES } from '../data/defaultData';
 import {
-  computeFinancialSummary,
-  formatIDR,
-  type FinancialReportScope,
-} from '../engines/financialEngine';
-import type { DivisionId, TransactionType } from '../types/lifeos';
+  ConfirmDialog,
+  EmptyStateCard,
+  InfoTooltip,
+  formatPeriodLabel,
+  getTodayInPeriod,
+} from '../components/UXHelpers';
+import type { ActionHorizon, ActionPlan, DivisionId } from '../types/lifeos';
 
 interface DailyLogViewProps {
   initialSubTab?: string;
+  onOpenQuickInput: () => void;
 }
 
-export const DailyLogView: React.FC<DailyLogViewProps> = ({ initialSubTab }) => {
+export const DailyLogView: React.FC<DailyLogViewProps> = ({
+  initialSubTab,
+  onOpenQuickInput,
+}) => {
   const {
     state,
     addDailyLog,
     deleteDailyLog,
-    addTransaction,
-    deleteTransaction,
-    updateFinanceState,
+    upsertAction,
+    deleteAction,
     showToast,
   } = useLifeOS();
 
-  const [subTab, setSubTab] = useState<'log' | 'finance'>(
-    initialSubTab === 'finance' ? 'finance' : 'log'
+  const [subTab, setSubTab] = useState<'catatan' | 'tindakan'>(
+    initialSubTab === 'tindakan' || initialSubTab === 'actions' ? 'tindakan' : 'catatan'
   );
 
   useEffect(() => {
-    if (initialSubTab === 'log' || initialSubTab === 'finance') {
-      setSubTab(initialSubTab);
+    if (initialSubTab === 'tindakan' || initialSubTab === 'actions') {
+      setSubTab('tindakan');
+    } else if (initialSubTab === 'catatan' || initialSubTab === 'log') {
+      setSubTab('catatan');
     }
   }, [initialSubTab]);
 
-  // --- Quick Daily Log State ---
-  const todayStr = `${state.activePeriod}-02`;
-  const [logDate, setLogDate] = useState(todayStr);
+  // --- Daily Log Search, Filter & Detailed Form ---
+  const [logSearch, setLogSearch] = useState('');
+  const [logDivFilter, setLogDivFilter] = useState<'all' | DivisionId>('all');
+  const [logScope, setLogScope] = useState<'daily' | 'weekly' | 'monthly'>('monthly');
+  const [detailFormOpen, setDetailFormOpen] = useState(false);
+
+  const [logDate, setLogDate] = useState(() => getTodayInPeriod(state.activePeriod));
   const [logTime, setLogTime] = useState('08:00');
   const [logDivision, setLogDivision] = useState<DivisionId>('health');
   const [logCategory, setLogCategory] = useState('Aktivitas Fisik');
@@ -64,65 +67,85 @@ export const DailyLogView: React.FC<DailyLogViewProps> = ({ initialSubTab }) => 
   const [logSat, setLogSat] = useState(4);
   const [logNotes, setLogNotes] = useState('');
   const [logPhoto, setLogPhoto] = useState<string | undefined>(undefined);
-  const [logSummaryScope, setLogSummaryScope] = useState<'daily' | 'weekly' | 'monthly'>('monthly');
 
-  // --- Financial Center State ---
-  const [finScope, setFinScope] = useState<FinancialReportScope>('monthly');
-  const [txType, setTxType] = useState<TransactionType>('expense');
-  const [txCategory, setTxCategory] = useState('Kebutuhan Pokok');
-  const [txAmount, setTxAmount] = useState('');
-  const [txDate, setTxDate] = useState(todayStr);
-  const [txNotes, setTxNotes] = useState('');
-  const [newCategoryName, setNewCategoryName] = useState('');
+  // --- Action Planner State ---
+  const [actionFormOpen, setActionFormOpen] = useState(false);
+  const [actionTitle, setActionTitle] = useState('');
+  const [actionHorizon, setActionHorizon] = useState<ActionHorizon>('weekly');
+  const [actionDivision, setActionDivision] = useState<DivisionId>('health');
+  const [actionGoalId, setActionGoalId] = useState('');
+  const [actionKpiId, setActionKpiId] = useState('');
+  const [actionDeadline, setActionDeadline] = useState(() => getTodayInPeriod(state.activePeriod));
+  const [actionTopPrio, setActionTopPrio] = useState(false);
+  const [actionFilter, setActionFilter] = useState<'all' | ActionHorizon>('all');
+  const [actionSearch, setActionSearch] = useState('');
 
-  // Balance Sheet quick add state
-  const [assetName, setAssetName] = useState('');
-  const [assetValue, setAssetValue] = useState('');
-  const [debtName, setDebtName] = useState('');
-  const [debtBalance, setDebtBalance] = useState('');
-  const [debtMonthly, setDebtMonthly] = useState('');
-  const [fgName, setFgName] = useState('');
-  const [fgTarget, setFgTarget] = useState('');
-  const [fgCurrent, setFgCurrent] = useState('');
+  // --- Confirmation Dialog State ---
+  const [pendingDelete, setPendingDelete] = useState<{
+    kind: 'log' | 'action';
+    id: string;
+    label: string;
+  } | null>(null);
 
-  const financialSummary = useMemo(
-    () =>
-      computeFinancialSummary(
-        state.transactions,
-        state.financeState,
-        state.activePeriod,
-        finScope
-      ),
-    [state.transactions, state.financeState, state.activePeriod, finScope]
-  );
+  useEffect(() => {
+    setLogDate(getTodayInPeriod(state.activePeriod));
+  }, [state.activePeriod]);
 
   const filteredLogs = useMemo(() => {
-    if (logSummaryScope === 'daily') {
-      return state.dailyLogs.filter((l) => l.date === logDate);
+    let base = state.dailyLogs;
+    if (logScope === 'daily') {
+      base = base.filter((l) => l.date === logDate);
+    } else if (logScope === 'weekly') {
+      base = base.slice(0, 14);
+    } else {
+      base = base.filter((l) => l.date.startsWith(state.activePeriod));
     }
-    if (logSummaryScope === 'weekly') {
-      return state.dailyLogs.slice(0, 14);
+    if (logDivFilter !== 'all') {
+      base = base.filter((l) => l.divisionId === logDivFilter);
     }
-    return state.dailyLogs.filter((l) => l.date.startsWith(state.activePeriod));
-  }, [logDate, logSummaryScope, state.activePeriod, state.dailyLogs]);
+    if (logSearch.trim()) {
+      const q = logSearch.trim().toLowerCase();
+      base = base.filter(
+        (l) =>
+          l.title.toLowerCase().includes(q) ||
+          l.category.toLowerCase().includes(q) ||
+          l.notes.toLowerCase().includes(q)
+      );
+    }
+    return base;
+  }, [logDate, logDivFilter, logScope, logSearch, state.activePeriod, state.dailyLogs]);
 
   const avgMood = useMemo(() => {
     if (filteredLogs.length === 0) return null;
-    return (
-      Math.round(
-        (filteredLogs.reduce((a, l) => a + l.mood, 0) / filteredLogs.length) * 10
-      ) / 10
-    );
+    return Math.round((filteredLogs.reduce((a, l) => a + l.mood, 0) / filteredLogs.length) * 10) / 10;
   }, [filteredLogs]);
 
   const avgSat = useMemo(() => {
     if (filteredLogs.length === 0) return null;
     return (
-      Math.round(
-        (filteredLogs.reduce((a, l) => a + l.satisfaction, 0) / filteredLogs.length) * 10
-      ) / 10
+      Math.round((filteredLogs.reduce((a, l) => a + l.satisfaction, 0) / filteredLogs.length) * 10) /
+      10
     );
   }, [filteredLogs]);
+
+  const activeTopPriorityCount = useMemo(
+    () => state.actions.filter((a) => a.isTopPriority && a.status !== 'done').length,
+    [state.actions]
+  );
+
+  const filteredActions = useMemo(() => {
+    let list = state.actions;
+    if (actionFilter !== 'all') {
+      list = list.filter((a) => a.horizon === actionFilter);
+    }
+    if (actionSearch.trim()) {
+      const q = actionSearch.trim().toLowerCase();
+      list = list.filter(
+        (a) => a.title.toLowerCase().includes(q) || a.notes.toLowerCase().includes(q)
+      );
+    }
+    return list;
+  }, [actionFilter, actionSearch, state.actions]);
 
   const handlePhotoUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -147,10 +170,25 @@ export const DailyLogView: React.FC<DailyLogViewProps> = ({ initialSubTab }) => 
     reader.readAsDataURL(file);
   };
 
-  const handleQuickLogSubmit = (e: React.FormEvent) => {
+  const handleTemplateTap = (tpl: (typeof QUICK_LOG_TEMPLATES)[number]) => {
+    addDailyLog({
+      date: getTodayInPeriod(state.activePeriod),
+      time: new Date().toTimeString().slice(0, 5),
+      divisionId: tpl.divisionId,
+      category: tpl.category,
+      title: tpl.title,
+      numericValue: tpl.numericValue,
+      unit: tpl.unit,
+      mood: tpl.mood,
+      satisfaction: tpl.satisfaction,
+      notes: '',
+    });
+  };
+
+  const handleDetailedLogSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!logTitle.trim()) {
-      showToast('error', 'Isi ringkasan aktivitas terlebih dahulu.');
+      showToast('error', 'Tuliskan dulu nama aktivitas yang ingin dicatat.');
       return;
     }
     addDailyLog({
@@ -170,118 +208,132 @@ export const DailyLogView: React.FC<DailyLogViewProps> = ({ initialSubTab }) => 
     setLogNum('');
     setLogNotes('');
     setLogPhoto(undefined);
+    setDetailFormOpen(false);
   };
 
-  const handleTemplateTap = (tpl: (typeof QUICK_LOG_TEMPLATES)[number]) => {
-    addDailyLog({
-      date: logDate,
-      time: new Date().toTimeString().slice(0, 5),
-      divisionId: tpl.divisionId,
-      category: tpl.category,
-      title: tpl.title,
-      numericValue: tpl.numericValue,
-      unit: tpl.unit,
-      mood: tpl.mood,
-      satisfaction: tpl.satisfaction,
-      notes: 'Dicatat lewat template cepat 1-ketuk.',
-    });
-  };
-
-  const availableCategories =
-    txType === 'income'
-      ? state.financeState.customIncomeCategories
-      : state.financeState.customExpenseCategories;
-
-  const handleAddTransaction = (e: React.FormEvent) => {
+  const handleCreateAction = (e: React.FormEvent) => {
     e.preventDefault();
-    const amountNum = Number(txAmount);
-    const res = addTransaction({
-      type: txType,
-      category: txCategory || availableCategories[0] || 'Lainnya',
-      amount: amountNum,
-      date: txDate,
-      notes: txNotes.trim(),
-    });
-    if (!res.ok) {
-      showToast('error', res.error || 'Gagal mencatat transaksi.');
+    if (!actionTitle.trim()) {
+      showToast('error', 'Tuliskan rencana tindakan terlebih dahulu.');
       return;
     }
-    setTxAmount('');
-    setTxNotes('');
+    const res = upsertAction({
+      id: `act-${Date.now()}`,
+      userId: state.profile.userId,
+      title: actionTitle.trim(),
+      horizon: actionHorizon,
+      divisionId: actionDivision,
+      goalId: actionGoalId || undefined,
+      kpiId: actionKpiId || undefined,
+      deadline: actionDeadline,
+      isTopPriority: actionTopPrio,
+      status: 'todo',
+      notes: '',
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    });
+    if (!res.ok) {
+      showToast('error', res.error || 'Gagal menambahkan tindakan.');
+      return;
+    }
+    setActionTitle('');
+    setActionTopPrio(false);
+    setActionFormOpen(false);
+    showToast('success', 'Tindakan baru ditambahkan ke daftar.');
   };
 
-  const handleAddCustomCategory = () => {
-    const clean = newCategoryName.trim();
-    if (!clean) return;
-    updateFinanceState((prev) => {
-      if (txType === 'income') {
-        if (prev.customIncomeCategories.includes(clean)) return prev;
-        return { ...prev, customIncomeCategories: [...prev.customIncomeCategories, clean] };
-      }
-      if (prev.customExpenseCategories.includes(clean)) return prev;
-      return { ...prev, customExpenseCategories: [...prev.customExpenseCategories, clean] };
-    });
-    setTxCategory(clean);
-    setNewCategoryName('');
-    showToast('success', `Kategori "${clean}" ditambahkan.`);
+  const handleConfirmDelete = () => {
+    if (!pendingDelete) return;
+    if (pendingDelete.kind === 'log') {
+      deleteDailyLog(pendingDelete.id);
+      showToast('info', 'Catatan aktivitas dihapus.');
+    } else {
+      deleteAction(pendingDelete.id);
+      showToast('info', 'Tindakan dihapus dari daftar.');
+    }
+    setPendingDelete(null);
   };
 
   return (
     <div className="space-y-6">
+      {/* Header & Sub-tab Switcher */}
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
         <div>
           <p className="text-xs font-medium text-teal-600 dark:text-teal-400">
-            Pencatatan Harian & Arus Kas Pribadi
+            Aktivitas · {formatPeriodLabel(state.activePeriod)}
           </p>
           <h1 className="mt-1 text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
-            Daily Life Log & Financial Center
+            Catatan Harian & Daftar Tindakan
           </h1>
+          <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
+            Catat kegiatan penting dalam hitungan detik dan jaga fokus pada maksimal 3 prioritas utama.
+          </p>
         </div>
 
-        <div className="flex items-center gap-1 p-1 rounded-xl bg-slate-200/70 dark:bg-slate-800/80">
+        <div className="flex items-center gap-1 p-1 rounded-xl bg-slate-200/70 dark:bg-slate-800/80 w-full sm:w-auto">
           <button
             type="button"
-            onClick={() => setSubTab('log')}
-            className={`px-4 py-2 rounded-lg text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
-              subTab === 'log'
+            onClick={() => setSubTab('catatan')}
+            className={`flex-1 sm:flex-none min-h-[42px] px-4 py-2 rounded-lg text-xs sm:text-sm font-medium transition-colors whitespace-nowrap cursor-pointer ${
+              subTab === 'catatan'
                 ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
                 : 'text-slate-600 dark:text-slate-400'
             }`}
           >
-            Daily Life Log
+            Catatan Harian
           </button>
           <button
             type="button"
-            onClick={() => setSubTab('finance')}
-            className={`px-4 py-2 rounded-lg text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
-              subTab === 'finance'
+            onClick={() => setSubTab('tindakan')}
+            className={`flex-1 sm:flex-none min-h-[42px] px-4 py-2 rounded-lg text-xs sm:text-sm font-medium transition-colors whitespace-nowrap cursor-pointer ${
+              subTab === 'tindakan'
                 ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
                 : 'text-slate-600 dark:text-slate-400'
             }`}
           >
-            Financial Center
+            Daftar Tindakan ({state.actions.filter((a) => a.status !== 'done').length})
           </button>
         </div>
       </div>
 
-      {/* SUBTAB 1: DAILY LIFE LOG */}
-      {subTab === 'log' && (
-        <div className="space-y-6">
-          {/* 1-Tap Quick Templates */}
-          <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-5">
-            <div className="flex items-center gap-2 mb-3">
-              <Zap className="w-4 h-4 text-teal-600 dark:text-teal-400" />
-              <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
-                Catat 1-Ketuk (Template Cepat)
-              </h2>
+      {/* TAB 1: CATATAN HARIAN */}
+      {subTab === 'catatan' && (
+        <div className="space-y-5">
+          {/* 1-Tap Quick Templates + Action Buttons */}
+          <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/75 p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <Zap className="w-4 h-4 text-teal-600 dark:text-teal-400" />
+                <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
+                  Catat Cepat dalam 1 Ketukan
+                </h2>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={onOpenQuickInput}
+                  className="min-h-[42px] inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs sm:text-sm font-medium cursor-pointer"
+                >
+                  <Plus className="w-4 h-4" />
+                  Catat Aktivitas
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDetailFormOpen((v) => !v)}
+                  className="min-h-[42px] px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs sm:text-sm font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+                >
+                  {detailFormOpen ? 'Tutup Form Lengkap' : 'Form Lengkap + Foto'}
+                </button>
+              </div>
             </div>
+
             <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
               {QUICK_LOG_TEMPLATES.map((tpl) => (
                 <button
                   key={tpl.id}
                   type="button"
                   onClick={() => handleTemplateTap(tpl)}
-                  className="text-left rounded-xl border border-slate-200 dark:border-slate-800 hover:border-teal-500/60 bg-slate-50/70 dark:bg-slate-950/60 p-3 transition-colors cursor-pointer"
+                  className="min-h-[56px] text-left rounded-xl border border-slate-200 dark:border-slate-800 hover:border-teal-500 bg-slate-50/70 dark:bg-slate-950/60 p-3 transition-colors cursor-pointer"
                 >
                   <p className="text-xs font-semibold text-slate-900 dark:text-white truncate">
                     {tpl.label}
@@ -294,24 +346,29 @@ export const DailyLogView: React.FC<DailyLogViewProps> = ({ initialSubTab }) => 
             </div>
           </section>
 
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-            {/* Simple Fast Entry Form */}
+          {/* Optional Detailed Form (collapsed by default so users aren't overwhelmed) */}
+          {detailFormOpen && (
             <form
-              onSubmit={handleQuickLogSubmit}
-              className="lg:col-span-5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-5 space-y-4 h-fit"
+              onSubmit={handleDetailedLogSubmit}
+              className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80 p-5 space-y-4"
             >
-              <h2 className="text-base font-semibold text-slate-900 dark:text-white">
-                Catat Aktivitas Baru
-              </h2>
+              <div>
+                <h2 className="text-base font-semibold text-slate-900 dark:text-white">
+                  Catatan Aktivitas Lengkap (Opsional)
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  Gunakan jika ingin melampirkan angka capaian spesifik, jam, atau foto bukti.
+                </p>
+              </div>
 
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
                 <div>
                   <label className="block text-xs text-slate-500 mb-1">Tanggal</label>
                   <input
                     type="date"
                     value={logDate}
                     onChange={(e) => setLogDate(e.target.value)}
-                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs font-mono text-slate-900 dark:text-white"
+                    className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-sm font-mono text-slate-900 dark:text-white"
                   />
                 </div>
                 <div>
@@ -320,18 +377,15 @@ export const DailyLogView: React.FC<DailyLogViewProps> = ({ initialSubTab }) => 
                     type="time"
                     value={logTime}
                     onChange={(e) => setLogTime(e.target.value)}
-                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs font-mono text-slate-900 dark:text-white"
+                    className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-sm font-mono text-slate-900 dark:text-white"
                   />
                 </div>
-              </div>
-
-              <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs text-slate-500 mb-1">Divisi Kehidupan</label>
+                  <label className="block text-xs text-slate-500 mb-1">Aspek Kehidupan</label>
                   <select
                     value={logDivision}
                     onChange={(e) => setLogDivision(e.target.value as DivisionId)}
-                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs text-slate-900 dark:text-white"
+                    className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-sm text-slate-900 dark:text-white"
                   >
                     {state.divisions.map((d) => (
                       <option key={d.id} value={d.id}>
@@ -346,24 +400,23 @@ export const DailyLogView: React.FC<DailyLogViewProps> = ({ initialSubTab }) => 
                     type="text"
                     value={logCategory}
                     onChange={(e) => setLogCategory(e.target.value)}
-                    placeholder="Olahraga, Belajar..."
-                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs text-slate-900 dark:text-white"
+                    placeholder="Contoh: Olahraga, Belajar"
+                    className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-sm text-slate-900 dark:text-white"
                   />
                 </div>
               </div>
 
-              <div>
-                <label className="block text-xs text-slate-500 mb-1">Aktivitas</label>
-                <input
-                  type="text"
-                  value={logTitle}
-                  onChange={(e) => setLogTitle(e.target.value)}
-                  placeholder="Apa yang Anda lakukan hari ini?"
-                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-sm text-slate-900 dark:text-white"
-                />
-              </div>
-
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                <div className="md:col-span-1">
+                  <label className="block text-xs text-slate-500 mb-1">Apa yang dilakukan?</label>
+                  <input
+                    type="text"
+                    value={logTitle}
+                    onChange={(e) => setLogTitle(e.target.value)}
+                    placeholder="Contoh: Lari pagi 5 km"
+                    className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-sm text-slate-900 dark:text-white"
+                  />
+                </div>
                 <div>
                   <label className="block text-xs text-slate-500 mb-1">Capaian Angka (Opsional)</label>
                   <input
@@ -372,7 +425,7 @@ export const DailyLogView: React.FC<DailyLogViewProps> = ({ initialSubTab }) => 
                     value={logNum}
                     onChange={(e) => setLogNum(e.target.value)}
                     placeholder="Contoh: 30"
-                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs font-mono text-slate-900 dark:text-white"
+                    className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-sm font-mono text-slate-900 dark:text-white"
                   />
                 </div>
                 <div>
@@ -382,16 +435,18 @@ export const DailyLogView: React.FC<DailyLogViewProps> = ({ initialSubTab }) => 
                     value={logUnit}
                     onChange={(e) => setLogUnit(e.target.value)}
                     placeholder="menit, jam, halaman"
-                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs text-slate-900 dark:text-white"
+                    className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-sm text-slate-900 dark:text-white"
                   />
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
                   <div className="flex justify-between text-xs text-slate-500 mb-1">
                     <span>Suasana Hati</span>
-                    <span className="font-mono">{logMood}/5</span>
+                    <span className="font-mono font-semibold text-slate-900 dark:text-white">
+                      {logMood}/5
+                    </span>
                   </div>
                   <input
                     type="range"
@@ -405,7 +460,9 @@ export const DailyLogView: React.FC<DailyLogViewProps> = ({ initialSubTab }) => 
                 <div>
                   <div className="flex justify-between text-xs text-slate-500 mb-1">
                     <span>Kepuasan</span>
-                    <span className="font-mono">{logSat}/5</span>
+                    <span className="font-mono font-semibold text-slate-900 dark:text-white">
+                      {logSat}/5
+                    </span>
                   </div>
                   <input
                     type="range"
@@ -420,19 +477,19 @@ export const DailyLogView: React.FC<DailyLogViewProps> = ({ initialSubTab }) => 
 
               <div>
                 <label className="block text-xs text-slate-500 mb-1">Catatan Singkat (Opsional)</label>
-                <textarea
-                  rows={2}
+                <input
+                  type="text"
                   value={logNotes}
                   onChange={(e) => setLogNotes(e.target.value)}
-                  placeholder="Refleksi singkat..."
-                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs text-slate-900 dark:text-white"
+                  placeholder="Contoh: Merasa lebih fokus setelah olahraga pagi"
+                  className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-sm text-slate-900 dark:text-white"
                 />
               </div>
 
-              <div className="flex items-center justify-between gap-3">
-                <label className="inline-flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-300 hover:text-teal-600 cursor-pointer">
-                  <Camera className="w-4 h-4" />
-                  <span>{logPhoto ? 'Foto Bukti Terpasang' : 'Foto Bukti (Opsional)'}</span>
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                <label className="min-h-[44px] inline-flex items-center gap-2 px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:border-teal-500 cursor-pointer">
+                  <Camera className="w-4 h-4 text-teal-600" />
+                  <span>{logPhoto ? 'Foto Bukti Terpasang' : 'Lampirkan Foto (Opsional)'}</span>
                   <input
                     type="file"
                     accept="image/*"
@@ -440,714 +497,450 @@ export const DailyLogView: React.FC<DailyLogViewProps> = ({ initialSubTab }) => 
                     className="hidden"
                   />
                 </label>
-                <button
-                  type="submit"
-                  className="px-4 py-2.5 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs font-medium cursor-pointer"
-                >
-                  Simpan Log
-                </button>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setDetailFormOpen(false)}
+                    className="min-h-[44px] px-4 py-2 rounded-xl text-sm text-slate-600 dark:text-slate-300 cursor-pointer"
+                  >
+                    Batal
+                  </button>
+                  <button
+                    type="submit"
+                    className="min-h-[44px] px-5 py-2 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-sm font-medium cursor-pointer"
+                  >
+                    Simpan Catatan
+                  </button>
+                </div>
               </div>
             </form>
+          )}
 
-            {/* Activity Summary & Timeline */}
-            <div className="lg:col-span-7 space-y-4">
-              <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-5">
-                <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
-                  <h2 className="text-base font-semibold text-slate-900 dark:text-white">
-                    Ringkasan Aktivitas
-                  </h2>
-                  <div className="flex items-center gap-1 p-1 rounded-lg bg-slate-100 dark:bg-slate-800">
-                    {[
-                      { id: 'daily', label: 'Harian' },
-                      { id: 'weekly', label: 'Mingguan' },
-                      { id: 'monthly', label: 'Bulanan' },
-                    ].map((s) => (
-                      <button
-                        key={s.id}
-                        type="button"
-                        onClick={() => setLogSummaryScope(s.id as typeof logSummaryScope)}
-                        className={`px-2.5 py-1 rounded-md text-xs font-medium cursor-pointer ${
-                          logSummaryScope === s.id
-                            ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
-                            : 'text-slate-500'
-                        }`}
-                      >
-                        {s.label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-3 gap-3 pb-4 border-b border-slate-100 dark:border-slate-800">
-                  <div>
-                    <p className="text-xs text-slate-500">Total Entri</p>
-                    <p className="text-xl font-bold font-mono tabular-nums text-slate-900 dark:text-white mt-0.5">
-                      {filteredLogs.length}
-                    </p>
-                  </div>
-                  <div>
-                    <p className="text-xs text-slate-500">Rata-rata Mood</p>
-                    <p className="text-xl font-bold font-mono tabular-nums text-teal-600 dark:text-teal-400 mt-0.5">
-                      {avgMood !== null ? `${avgMood}/5` : '—'}
-                    </p>
-                  </div>
-                  <div>
-                    <p className="text-xs text-slate-500">Rata-rata Kepuasan</p>
-                    <p className="text-xl font-bold font-mono tabular-nums text-slate-900 dark:text-white mt-0.5">
-                      {avgSat !== null ? `${avgSat}/5` : '—'}
-                    </p>
-                  </div>
-                </div>
-
-                {filteredLogs.length === 0 ? (
-                  <p className="py-8 text-center text-sm text-slate-500 dark:text-slate-400">
-                    Belum ada catatan pada rentang waktu ini. Gunakan tombol template cepat di atas untuk mencatat dalam 1 ketukan.
+          {/* Summary, Search, Filter & Activity List */}
+          <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/75 p-5 space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="grid grid-cols-3 gap-4 sm:gap-8">
+                <div>
+                  <p className="text-xs text-slate-500">Total Catatan</p>
+                  <p className="text-xl font-bold font-mono tabular-nums text-slate-900 dark:text-white">
+                    {filteredLogs.length}
                   </p>
-                ) : (
-                  <div className="divide-y divide-slate-100 dark:divide-slate-800/80 mt-2">
-                    {filteredLogs.map((log) => (
-                      <div key={log.id} className="py-3.5 flex items-start justify-between gap-3">
-                        <div className="flex items-start gap-3">
-                          {log.photoThumbnail && (
-                            <img
-                              src={log.photoThumbnail}
-                              alt={log.title}
-                              referrerPolicy="no-referrer"
-                              className="w-12 h-12 rounded-lg object-cover border border-slate-200 dark:border-slate-700 shrink-0"
-                            />
-                          )}
-                          <div>
-                            <p className="text-sm font-medium text-slate-900 dark:text-white">
-                              {log.title}
-                            </p>
-                            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                              {log.date} · {log.time} · {DIVISION_META[log.divisionId]?.shortName} ·{' '}
-                              {log.category}
-                              {log.numericValue !== null && log.numericValue !== undefined
-                                ? ` · ${log.numericValue} ${log.unit || ''}`
-                                : ''}
-                            </p>
-                            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                              Mood {log.mood}/5 · Kepuasan {log.satisfaction}/5
-                              {log.notes ? ` — ${log.notes}` : ''}
-                            </p>
-                          </div>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => deleteDailyLog(log.id)}
-                          className="p-1.5 text-slate-400 hover:text-rose-500 cursor-pointer shrink-0"
-                          title="Hapus catatan"
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                )}
+                </div>
+                <div>
+                  <p className="text-xs text-slate-500">Rata-rata Mood</p>
+                  <p className="text-xl font-bold font-mono tabular-nums text-teal-600 dark:text-teal-400">
+                    {avgMood !== null ? `${avgMood}/5` : '—'}
+                  </p>
+                </div>
+                <div>
+                  <p className="text-xs text-slate-500">Kepuasan</p>
+                  <p className="text-xl font-bold font-mono tabular-nums text-slate-900 dark:text-white">
+                    {avgSat !== null ? `${avgSat}/5` : '—'}
+                  </p>
+                </div>
               </div>
-            </div>
-          </div>
-        </div>
-      )}
 
-      {/* SUBTAB 2: FINANCIAL CENTER */}
-      {subTab === 'finance' && (
-        <div className="space-y-6">
-          {/* Period Scope Switcher */}
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <p className="text-xs text-slate-500 dark:text-slate-400">
-              Laporan Keuangan: <strong className="text-slate-900 dark:text-white">{financialSummary.periodLabel}</strong> · Pemisahan kapasitas penghasilan & pengelolaan kas
-            </p>
-            <div className="flex items-center gap-1 p-1 rounded-lg bg-slate-100 dark:bg-slate-800">
-              {[
-                { id: 'monthly', label: 'Bulanan' },
-                { id: 'quarterly', label: 'Kuartalan' },
-                { id: 'annual', label: 'Tahunan' },
-                { id: 'all', label: 'Semua' },
-              ].map((sc) => (
-                <button
-                  key={sc.id}
-                  type="button"
-                  onClick={() => setFinScope(sc.id as FinancialReportScope)}
-                  className={`px-3 py-1.5 rounded-md text-xs font-medium cursor-pointer ${
-                    finScope === sc.id
-                      ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
-                      : 'text-slate-500'
-                  }`}
-                >
-                  {sc.label}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          {/* 8 Key Financial Metrics */}
-          <div className="grid grid-cols-2 md:grid-cols-4 gap-3.5">
-            <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-4">
-              <p className="text-xs text-slate-500 flex items-center gap-1">
-                <TrendingUp className="w-3.5 h-3.5 text-emerald-500" /> Total Pemasukan
-              </p>
-              <p className="mt-1.5 text-lg font-bold font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
-                {formatIDR(financialSummary.totalIncome, true)}
-              </p>
-              <p className="text-[11px] text-slate-400 mt-0.5">Kapasitas penghasilan</p>
-            </div>
-
-            <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-4">
-              <p className="text-xs text-slate-500 flex items-center gap-1">
-                <TrendingDown className="w-3.5 h-3.5 text-rose-500" /> Total Pengeluaran
-              </p>
-              <p className="mt-1.5 text-lg font-bold font-mono tabular-nums text-slate-900 dark:text-white">
-                {formatIDR(financialSummary.totalExpenses, true)}
-              </p>
-              <p className="text-[11px] text-slate-400 mt-0.5">
-                Cicilan utang: {formatIDR(financialSummary.totalDebtPayments, true)}
-              </p>
-            </div>
-
-            <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-4">
-              <p className="text-xs text-slate-500">Arus Kas Bersih</p>
-              <p
-                className={`mt-1.5 text-lg font-bold font-mono tabular-nums ${
-                  financialSummary.netCashFlow >= 0
-                    ? 'text-teal-600 dark:text-teal-400'
-                    : 'text-rose-600 dark:text-rose-400'
-                }`}
-              >
-                {financialSummary.netCashFlow >= 0 ? '+' : ''}
-                {formatIDR(financialSummary.netCashFlow, true)}
-              </p>
-              <p className="text-[11px] text-slate-400 mt-0.5">
-                Rasio Tabungan:{' '}
-                {financialSummary.savingsRatio !== null ? `${financialSummary.savingsRatio}%` : '—'}
-              </p>
-            </div>
-
-            <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-4">
-              <p className="text-xs text-slate-500 flex items-center gap-1">
-                <Wallet className="w-3.5 h-3.5 text-teal-500" /> Kekayaan Bersih
-              </p>
-              <p className="mt-1.5 text-lg font-bold font-mono tabular-nums text-slate-900 dark:text-white">
-                {formatIDR(financialSummary.netWorth, true)}
-              </p>
-              <p className="text-[11px] text-slate-400 mt-0.5">
-                Aset {formatIDR(financialSummary.totalAssets, true)} · Utang{' '}
-                {formatIDR(financialSummary.totalLiabilities, true)}
-              </p>
-            </div>
-          </div>
-
-          {/* Transaction Entry & Expense Category Chart */}
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-            <form
-              onSubmit={handleAddTransaction}
-              className="lg:col-span-5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-5 space-y-3.5 h-fit"
-            >
-              <h2 className="text-base font-semibold text-slate-900 dark:text-white">
-                Catat Transaksi Keuangan
-              </h2>
-
-              <div className="grid grid-cols-2 gap-2">
+              <div className="flex items-center gap-1 p-1 rounded-xl bg-slate-100 dark:bg-slate-800 w-fit">
                 {[
-                  { id: 'income', label: 'Pemasukan' },
-                  { id: 'expense', label: 'Pengeluaran' },
-                  { id: 'saving', label: 'Tabungan/Invest' },
-                  { id: 'debt_payment', label: 'Bayar Utang' },
-                ].map((t) => (
+                  { id: 'daily', label: 'Hari Ini' },
+                  { id: 'weekly', label: 'Terbaru' },
+                  { id: 'monthly', label: 'Bulan Ini' },
+                ].map((s) => (
                   <button
-                    key={t.id}
+                    key={s.id}
                     type="button"
-                    onClick={() => {
-                      const next = t.id as TransactionType;
-                      setTxType(next);
-                      const cats =
-                        next === 'income'
-                          ? state.financeState.customIncomeCategories
-                          : state.financeState.customExpenseCategories;
-                      setTxCategory(cats[0] || 'Lainnya');
-                    }}
-                    className={`py-2 px-3 rounded-lg text-xs font-medium border transition-colors cursor-pointer ${
-                      txType === t.id
-                        ? 'border-teal-500 bg-teal-500/10 text-teal-700 dark:text-teal-300'
-                        : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-400'
+                    onClick={() => setLogScope(s.id as typeof logScope)}
+                    className={`min-h-[36px] px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer ${
+                      logScope === s.id
+                        ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
+                        : 'text-slate-500'
                     }`}
                   >
-                    {t.label}
+                    {s.label}
                   </button>
                 ))}
               </div>
+            </div>
 
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs text-slate-500 mb-1">Kategori</label>
-                  <select
-                    value={txCategory}
-                    onChange={(e) => setTxCategory(e.target.value)}
-                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs text-slate-900 dark:text-white"
+            {/* Search & Division Filter */}
+            <div className="flex flex-col sm:flex-row gap-2.5 pt-2 border-t border-slate-100 dark:border-slate-800">
+              <div className="relative flex-1">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                <input
+                  type="search"
+                  value={logSearch}
+                  onChange={(e) => setLogSearch(e.target.value)}
+                  placeholder="Cari aktivitas atau catatan..."
+                  className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 pl-10 pr-3 py-2 text-sm text-slate-900 dark:text-white focus:border-teal-500 focus:outline-none"
+                />
+              </div>
+              <select
+                aria-label="Filter berdasarkan aspek hidup"
+                value={logDivFilter}
+                onChange={(e) => setLogDivFilter(e.target.value as 'all' | DivisionId)}
+                className="min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3.5 py-2 text-sm text-slate-900 dark:text-white"
+              >
+                <option value="all">Semua Aspek Hidup</option>
+                {state.divisions.map((d) => (
+                  <option key={d.id} value={d.id}>
+                    {d.shortName}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {filteredLogs.length === 0 ? (
+              <EmptyStateCard
+                title="Belum ada catatan aktivitas di filter ini"
+                description="Gunakan tombol + Catat Aktivitas atau ketuk salah satu template cepat di atas untuk mencatat kegiatan Anda kurang dari 30 detik."
+                actionLabel="Catat Aktivitas Sekarang"
+                onAction={onOpenQuickInput}
+              />
+            ) : (
+              <div className="divide-y divide-slate-100 dark:divide-slate-800/80">
+                {filteredLogs.map((log) => (
+                  <div
+                    key={log.id}
+                    className="py-3.5 flex items-start justify-between gap-3"
                   >
-                    {availableCategories.map((c) => (
-                      <option key={c} value={c}>
-                        {c}
+                    <div className="flex items-start gap-3 min-w-0">
+                      {log.photoThumbnail && (
+                        <img
+                          src={log.photoThumbnail}
+                          alt={log.title}
+                          referrerPolicy="no-referrer"
+                          className="w-12 h-12 rounded-xl object-cover border border-slate-200 dark:border-slate-700 shrink-0"
+                        />
+                      )}
+                      <div className="min-w-0">
+                        <p className="text-sm font-semibold text-slate-900 dark:text-white">
+                          {log.title}
+                        </p>
+                        <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                          {log.date} · {log.time} · {DIVISION_META[log.divisionId]?.shortName} ·{' '}
+                          {log.category}
+                          {log.numericValue !== null && log.numericValue !== undefined
+                            ? ` · ${log.numericValue} ${log.unit || ''}`
+                            : ''}
+                        </p>
+                        <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                          Kondisi {log.mood}/5 · Kepuasan {log.satisfaction}/5
+                          {log.notes ? ` — ${log.notes}` : ''}
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setPendingDelete({ kind: 'log', id: log.id, label: log.title })
+                      }
+                      aria-label={`Hapus catatan ${log.title}`}
+                      className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-slate-400 hover:text-rose-500 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer shrink-0"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+        </div>
+      )}
+
+      {/* TAB 2: DAFTAR TINDAKAN (ACTION PLANNER) */}
+      {subTab === 'tindakan' && (
+        <div className="space-y-5">
+          <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/75 p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div>
+              <div className="flex items-center gap-1.5">
+                <h2 className="text-base font-semibold text-slate-900 dark:text-white">
+                  Prioritas Utama Aktif: {activeTopPriorityCount} dari 3
+                </h2>
+                <InfoTooltip
+                  label="Batas 3 Prioritas Utama"
+                  explanation="Kami membatasi maksimal 3 prioritas utama aktif secara bersamaan agar Anda tetap fokus, tenang, dan tidak kewalahan."
+                />
+              </div>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                Ketuk lingkaran untuk menandai selesai, atau ketuk bintang untuk memilih prioritas utama.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setActionFormOpen((v) => !v)}
+              className="min-h-[44px] inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-sm font-medium whitespace-nowrap cursor-pointer"
+            >
+              <Plus className="w-4 h-4" />
+              {actionFormOpen ? 'Tutup Form' : 'Tambah Tindakan'}
+            </button>
+          </div>
+
+          {actionFormOpen && (
+            <form
+              onSubmit={handleCreateAction}
+              className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80 p-5 space-y-4"
+            >
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
+                Rencana Tindakan Baru
+              </h3>
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                <div className="md:col-span-2">
+                  <label className="block text-xs text-slate-500 mb-1">Apa yang ingin diselesaikan?</label>
+                  <input
+                    type="text"
+                    value={actionTitle}
+                    onChange={(e) => setActionTitle(e.target.value)}
+                    placeholder="Contoh: Jadwalkan pemeriksaan kesehatan tahunan"
+                    className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3.5 py-2 text-sm text-slate-900 dark:text-white"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs text-slate-500 mb-1">Tenggat Waktu</label>
+                  <input
+                    type="date"
+                    value={actionDeadline}
+                    onChange={(e) => setActionDeadline(e.target.value)}
+                    className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-sm font-mono text-slate-900 dark:text-white"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                <div>
+                  <label className="block text-xs text-slate-500 mb-1">Rentang Waktu</label>
+                  <select
+                    value={actionHorizon}
+                    onChange={(e) => setActionHorizon(e.target.value as ActionHorizon)}
+                    className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-sm text-slate-900 dark:text-white"
+                  >
+                    <option value="daily">Tugas Harian</option>
+                    <option value="weekly">Prioritas Mingguan</option>
+                    <option value="monthly">Rencana Bulanan</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs text-slate-500 mb-1">Aspek Kehidupan</label>
+                  <select
+                    value={actionDivision}
+                    onChange={(e) => setActionDivision(e.target.value as DivisionId)}
+                    className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-sm text-slate-900 dark:text-white"
+                  >
+                    {state.divisions.map((d) => (
+                      <option key={d.id} value={d.id}>
+                        {d.shortName}
                       </option>
                     ))}
                   </select>
                 </div>
                 <div>
-                  <label className="block text-xs text-slate-500 mb-1">Tanggal</label>
-                  <input
-                    type="date"
-                    value={txDate}
-                    onChange={(e) => setTxDate(e.target.value)}
-                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs font-mono text-slate-900 dark:text-white"
-                  />
+                  <label className="block text-xs text-slate-500 mb-1">Hubungkan ke Target (Opsional)</label>
+                  <select
+                    value={actionGoalId}
+                    onChange={(e) => setActionGoalId(e.target.value)}
+                    className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-sm text-slate-900 dark:text-white"
+                  >
+                    <option value="">Tidak dihubungkan</option>
+                    {state.goals.map((g) => (
+                      <option key={g.id} value={g.id}>
+                        {g.title}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs text-slate-500 mb-1">Hubungkan ke Indikator (Opsional)</label>
+                  <select
+                    value={actionKpiId}
+                    onChange={(e) => setActionKpiId(e.target.value)}
+                    className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-sm text-slate-900 dark:text-white"
+                  >
+                    <option value="">Tidak dihubungkan</option>
+                    {state.kpis
+                      .filter((k) => k.period === state.activePeriod)
+                      .map((k) => (
+                        <option key={k.id} value={k.id}>
+                          {k.name}
+                        </option>
+                      ))}
+                  </select>
                 </div>
               </div>
 
-              <div>
-                <label className="block text-xs text-slate-500 mb-1">Nominal (Rp)</label>
-                <input
-                  type="number"
-                  min={1}
-                  value={txAmount}
-                  onChange={(e) => setTxAmount(e.target.value)}
-                  placeholder="Contoh: 1500000"
-                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-sm font-mono tabular-nums text-slate-900 dark:text-white"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs text-slate-500 mb-1">Catatan</label>
-                <input
-                  type="text"
-                  value={txNotes}
-                  onChange={(e) => setTxNotes(e.target.value)}
-                  placeholder="Keterangan singkat..."
-                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs text-slate-900 dark:text-white"
-                />
-              </div>
-
-              <button
-                type="submit"
-                className="w-full py-2.5 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs font-medium cursor-pointer"
-              >
-                Simpan Transaksi
-              </button>
-
-              <div className="pt-3 border-t border-slate-100 dark:border-slate-800 flex items-center gap-2">
-                <input
-                  type="text"
-                  value={newCategoryName}
-                  onChange={(e) => setNewCategoryName(e.target.value)}
-                  placeholder="Tambah kategori kustom..."
-                  className="flex-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-1.5 text-xs text-slate-900 dark:text-white"
-                />
-                <button
-                  type="button"
-                  onClick={handleAddCustomCategory}
-                  className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
-                >
-                  + Kategori
-                </button>
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                <label className="inline-flex items-center gap-2.5 text-sm text-slate-700 dark:text-slate-200 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={actionTopPrio}
+                    onChange={(e) => setActionTopPrio(e.target.checked)}
+                    className="w-4 h-4 rounded accent-teal-600"
+                  />
+                  Jadikan Prioritas Utama (maks. 3 aktif)
+                </label>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setActionFormOpen(false)}
+                    className="min-h-[44px] px-4 py-2 rounded-xl text-sm text-slate-600 dark:text-slate-300 cursor-pointer"
+                  >
+                    Batal
+                  </button>
+                  <button
+                    type="submit"
+                    className="min-h-[44px] px-5 py-2 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-sm font-medium cursor-pointer"
+                  >
+                    Simpan Tindakan
+                  </button>
+                </div>
               </div>
             </form>
+          )}
 
-            <div className="lg:col-span-7 space-y-4">
-              <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-5">
-                <h3 className="text-sm font-semibold text-slate-900 dark:text-white mb-3">
-                  Distribusi Pengeluaran & Aliran Keluar
-                </h3>
-                {financialSummary.expenseByCategory.length === 0 ? (
-                  <p className="py-10 text-center text-xs text-slate-500">
-                    Belum ada transaksi pengeluaran pada periode ini.
-                  </p>
-                ) : (
-                  <div className="h-56 w-full">
-                    <ResponsiveContainer width="100%" height="100%">
-                      <BarChart
-                        data={financialSummary.expenseByCategory.slice(0, 6)}
-                        layout="vertical"
-                        margin={{ top: 4, right: 20, left: 20, bottom: 4 }}
+          {/* Filter & Search Bar */}
+          <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
+            <div className="flex items-center gap-1 p-1 rounded-xl bg-slate-100 dark:bg-slate-800 overflow-x-auto">
+              {[
+                { id: 'all', label: 'Semua' },
+                { id: 'daily', label: 'Harian' },
+                { id: 'weekly', label: 'Mingguan' },
+                { id: 'monthly', label: 'Bulanan' },
+              ].map((f) => (
+                <button
+                  key={f.id}
+                  type="button"
+                  onClick={() => setActionFilter(f.id as typeof actionFilter)}
+                  className={`min-h-[38px] px-3.5 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap cursor-pointer ${
+                    actionFilter === f.id
+                      ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
+                      : 'text-slate-500'
+                  }`}
+                >
+                  {f.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="relative sm:w-64">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+              <input
+                type="search"
+                value={actionSearch}
+                onChange={(e) => setActionSearch(e.target.value)}
+                placeholder="Cari tindakan..."
+                className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 pl-10 pr-3 py-2 text-sm text-slate-900 dark:text-white"
+              />
+            </div>
+          </div>
+
+          {filteredActions.length === 0 ? (
+            <EmptyStateCard
+              title="Belum ada daftar tindakan"
+              description="Tambahkan langkah sederhana yang bisa Anda selesaikan hari ini atau minggu ini agar target besar terasa nyata."
+              actionLabel="Tambah Tindakan Pertama"
+              onAction={() => setActionFormOpen(true)}
+            />
+          ) : (
+            <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/75 divide-y divide-slate-100 dark:divide-slate-800/80">
+              {filteredActions.map((act: ActionPlan) => {
+                const nextStatus = act.status === 'done' ? 'todo' : 'done';
+                return (
+                  <div
+                    key={act.id}
+                    className="p-4 flex items-start sm:items-center justify-between gap-3"
+                  >
+                    <div className="flex items-start gap-3 min-w-0 flex-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const res = upsertAction({ ...act, status: nextStatus });
+                          if (!res.ok) {
+                            showToast('error', res.error || 'Batas prioritas tercapai.');
+                          } else {
+                            showToast(
+                              'success',
+                              nextStatus === 'done'
+                                ? 'Tindakan ditandai selesai.'
+                                : 'Tindakan dibuka kembali.'
+                            );
+                          }
+                        }}
+                        aria-label={`Ubah status ${act.title}`}
+                        className="min-h-[44px] min-w-[44px] -m-2 flex items-center justify-center cursor-pointer shrink-0"
                       >
-                        <CartesianGrid strokeDasharray="3 3" stroke="#334155" strokeOpacity={0.2} />
-                        <XAxis
-                          type="number"
-                          tickFormatter={(v) => formatIDR(Number(v), true)}
-                          tick={{ fill: '#94A3B8', fontSize: 10 }}
-                        />
-                        <YAxis
-                          type="category"
-                          dataKey="category"
-                          width={110}
-                          tick={{ fill: '#94A3B8', fontSize: 11 }}
-                        />
-                        <Tooltip
-                          formatter={(val) => formatIDR(Number(val))}
-                          contentStyle={{
-                            backgroundColor: '#0F172A',
-                            borderColor: '#1E293B',
-                            borderRadius: '0.75rem',
-                            fontSize: '12px',
-                            color: '#F8FAFC',
-                          }}
-                        />
-                        <Bar dataKey="amount" fill="#14B8A6" radius={[0, 6, 6, 0]} />
-                      </BarChart>
-                    </ResponsiveContainer>
-                  </div>
-                )}
-              </div>
-
-              {/* Recent Transactions List */}
-              <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-5">
-                <h3 className="text-sm font-semibold text-slate-900 dark:text-white mb-2">
-                  Riwayat Transaksi ({state.transactions.length})
-                </h3>
-                <div className="divide-y divide-slate-100 dark:divide-slate-800/80 max-h-64 overflow-y-auto">
-                  {state.transactions.slice(0, 20).map((tx) => (
-                    <div key={tx.id} className="py-2.5 flex items-center justify-between gap-3">
-                      <div>
-                        <p className="text-xs font-medium text-slate-900 dark:text-white">
-                          {tx.category}
-                          {tx.notes ? ` — ${tx.notes}` : ''}
-                        </p>
-                        <p className="text-[11px] text-slate-500">
-                          {tx.date} ·{' '}
-                          {tx.type === 'income'
-                            ? 'Pemasukan'
-                            : tx.type === 'expense'
-                              ? 'Pengeluaran'
-                              : tx.type === 'saving'
-                                ? 'Tabungan'
-                                : 'Cicilan Utang'}
-                        </p>
-                      </div>
-                      <div className="flex items-center gap-2">
-                        <span
-                          className={`text-xs font-mono font-semibold tabular-nums ${
-                            tx.type === 'income'
-                              ? 'text-emerald-600 dark:text-emerald-400'
-                              : tx.type === 'saving'
-                                ? 'text-teal-600 dark:text-teal-400'
-                                : 'text-slate-800 dark:text-slate-200'
+                        {act.status === 'done' ? (
+                          <CheckCircle2 className="w-5 h-5 text-emerald-500" />
+                        ) : (
+                          <Circle className="w-5 h-5 text-slate-400 hover:text-teal-500" />
+                        )}
+                      </button>
+                      <div className="min-w-0">
+                        <p
+                          className={`text-sm font-medium ${
+                            act.status === 'done'
+                              ? 'line-through text-slate-400'
+                              : 'text-slate-900 dark:text-white'
                           }`}
                         >
-                          {tx.type === 'income' ? '+' : '-'}
-                          {formatIDR(tx.amount)}
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => deleteTransaction(tx.id)}
-                          className="p-1 text-slate-400 hover:text-rose-500 cursor-pointer"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
+                          {act.title}
+                        </p>
+                        <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                          {DIVISION_META[act.divisionId]?.shortName} ·{' '}
+                          {act.horizon === 'daily'
+                            ? 'Harian'
+                            : act.horizon === 'weekly'
+                              ? 'Mingguan'
+                              : 'Bulanan'}{' '}
+                          · Tenggat {act.deadline}
+                          {act.isTopPriority ? ' · Prioritas Utama' : ''}
+                        </p>
                       </div>
                     </div>
-                  ))}
-                </div>
-              </div>
-            </div>
-          </div>
 
-          {/* Emergency Fund, Assets, Liabilities & Financial Goals */}
-          <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
-            {/* Emergency Fund + Assets */}
-            <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-5 space-y-4">
-              <div>
-                <div className="flex items-center justify-between">
-                  <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
-                    Dana Darurat & Aset
-                  </h3>
-                  <span className="text-xs font-mono text-teal-600 dark:text-teal-400">
-                    {financialSummary.emergencyFundProgressPercent}%
-                  </span>
-                </div>
-                <div className="mt-2 h-1.5 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
-                  <div
-                    className="h-full bg-teal-500 rounded-full"
-                    style={{ width: `${financialSummary.emergencyFundProgressPercent}%` }}
-                  />
-                </div>
-                <div className="mt-3 grid grid-cols-2 gap-2">
-                  <div>
-                    <label className="block text-[11px] text-slate-400">Dana Darurat Saat Ini</label>
-                    <input
-                      type="number"
-                      value={state.financeState.emergencyFundCurrent}
-                      onChange={(e) =>
-                        updateFinanceState((p) => ({
-                          ...p,
-                          emergencyFundCurrent: Math.max(0, Number(e.target.value) || 0),
-                        }))
-                      }
-                      className="mt-1 w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-1.5 text-xs font-mono text-slate-900 dark:text-white"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-[11px] text-slate-400">Target Dana Darurat</label>
-                    <input
-                      type="number"
-                      value={state.financeState.emergencyFundTarget}
-                      onChange={(e) =>
-                        updateFinanceState((p) => ({
-                          ...p,
-                          emergencyFundTarget: Math.max(0, Number(e.target.value) || 0),
-                        }))
-                      }
-                      className="mt-1 w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-1.5 text-xs font-mono text-slate-900 dark:text-white"
-                    />
-                  </div>
-                </div>
-              </div>
-
-              <div className="pt-3 border-t border-slate-100 dark:border-slate-800 space-y-2">
-                <p className="text-xs font-medium text-slate-500">Daftar Aset</p>
-                {state.financeState.assets.map((a) => (
-                  <div key={a.id} className="flex items-center justify-between text-xs">
-                    <span className="text-slate-700 dark:text-slate-300 truncate">{a.name}</span>
-                    <div className="flex items-center gap-2">
-                      <span className="font-mono tabular-nums text-slate-900 dark:text-white">
-                        {formatIDR(a.value, true)}
-                      </span>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const res = upsertAction({ ...act, isTopPriority: !act.isTopPriority });
+                          if (!res.ok) {
+                            showToast('error', res.error || 'Maksimal 3 prioritas utama.');
+                          }
+                        }}
+                        aria-label="Tandai prioritas utama"
+                        className={`min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl cursor-pointer ${
+                          act.isTopPriority
+                            ? 'text-amber-500 bg-amber-500/10'
+                            : 'text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        <Star className="w-4 h-4" />
+                      </button>
                       <button
                         type="button"
                         onClick={() =>
-                          updateFinanceState((p) => ({
-                            ...p,
-                            assets: p.assets.filter((x) => x.id !== a.id),
-                          }))
+                          setPendingDelete({ kind: 'action', id: act.id, label: act.title })
                         }
-                        className="text-slate-400 hover:text-rose-500 cursor-pointer"
+                        aria-label={`Hapus tindakan ${act.title}`}
+                        className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-slate-400 hover:text-rose-500 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
                       >
-                        <Trash2 className="w-3 h-3" />
+                        <Trash2 className="w-4 h-4" />
                       </button>
                     </div>
                   </div>
-                ))}
-                <div className="flex gap-1.5 pt-2">
-                  <input
-                    type="text"
-                    value={assetName}
-                    onChange={(e) => setAssetName(e.target.value)}
-                    placeholder="Nama aset"
-                    className="flex-1 min-w-0 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2 py-1.5 text-xs text-slate-900 dark:text-white"
-                  />
-                  <input
-                    type="number"
-                    value={assetValue}
-                    onChange={(e) => setAssetValue(e.target.value)}
-                    placeholder="Nilai Rp"
-                    className="w-24 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2 py-1.5 text-xs font-mono text-slate-900 dark:text-white"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (!assetName.trim() || Number(assetValue) <= 0) return;
-                      updateFinanceState((p) => ({
-                        ...p,
-                        assets: [
-                          ...p.assets,
-                          {
-                            id: `ast-${Date.now()}`,
-                            name: assetName.trim(),
-                            category: 'Aset',
-                            value: Number(assetValue),
-                          },
-                        ],
-                      }));
-                      setAssetName('');
-                      setAssetValue('');
-                    }}
-                    className="p-1.5 rounded-lg bg-teal-600 text-white cursor-pointer"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              </div>
+                );
+              })}
             </div>
-
-            {/* Liabilities & Debt Management */}
-            <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-5 space-y-3">
-              <div className="flex items-center justify-between">
-                <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
-                  Liabilitas & Manajemen Utang
-                </h3>
-                <span className="text-xs font-mono text-rose-500">
-                  {formatIDR(financialSummary.totalLiabilities, true)}
-                </span>
-              </div>
-              <div className="space-y-2.5">
-                {state.financeState.liabilities.map((l) => (
-                  <div
-                    key={l.id}
-                    className="flex items-start justify-between text-xs pb-2 border-b border-slate-100 dark:border-slate-800/70 last:border-0"
-                  >
-                    <div>
-                      <p className="font-medium text-slate-900 dark:text-white">{l.name}</p>
-                      <p className="text-[11px] text-slate-500">
-                        Cicilan {formatIDR(l.monthlyPayment, true)}/bln · Bunga {l.interestRate}%
-                      </p>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <span className="font-mono tabular-nums text-slate-900 dark:text-white">
-                        {formatIDR(l.balance, true)}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          updateFinanceState((p) => ({
-                            ...p,
-                            liabilities: p.liabilities.filter((x) => x.id !== l.id),
-                          }))
-                        }
-                        className="text-slate-400 hover:text-rose-500 cursor-pointer"
-                      >
-                        <Trash2 className="w-3 h-3" />
-                      </button>
-                    </div>
-                  </div>
-                ))}
-              </div>
-              <div className="grid grid-cols-3 gap-1.5 pt-2">
-                <input
-                  type="text"
-                  value={debtName}
-                  onChange={(e) => setDebtName(e.target.value)}
-                  placeholder="Utang"
-                  className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2 py-1.5 text-xs text-slate-900 dark:text-white"
-                />
-                <input
-                  type="number"
-                  value={debtBalance}
-                  onChange={(e) => setDebtBalance(e.target.value)}
-                  placeholder="Sisa Rp"
-                  className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2 py-1.5 text-xs font-mono text-slate-900 dark:text-white"
-                />
-                <div className="flex gap-1">
-                  <input
-                    type="number"
-                    value={debtMonthly}
-                    onChange={(e) => setDebtMonthly(e.target.value)}
-                    placeholder="Cicilan"
-                    className="w-full min-w-0 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2 py-1.5 text-xs font-mono text-slate-900 dark:text-white"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (!debtName.trim() || Number(debtBalance) <= 0) return;
-                      updateFinanceState((p) => ({
-                        ...p,
-                        liabilities: [
-                          ...p.liabilities,
-                          {
-                            id: `lia-${Date.now()}`,
-                            name: debtName.trim(),
-                            category: 'Utang',
-                            balance: Number(debtBalance),
-                            monthlyPayment: Number(debtMonthly) || 0,
-                            interestRate: 0,
-                          },
-                        ],
-                      }));
-                      setDebtName('');
-                      setDebtBalance('');
-                      setDebtMonthly('');
-                    }}
-                    className="p-1.5 rounded-lg bg-teal-600 text-white cursor-pointer shrink-0"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              </div>
-            </div>
-
-            {/* Financial Goals */}
-            <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-5 space-y-3">
-              <div className="flex items-center justify-between">
-                <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
-                  Target Finansial ({financialSummary.financialGoalProgressPercent}%)
-                </h3>
-              </div>
-              <div className="space-y-3">
-                {state.financeState.financialGoals.map((fg) => {
-                  const pct =
-                    fg.targetAmount > 0
-                      ? Math.min(100, Math.round((fg.currentAmount / fg.targetAmount) * 100))
-                      : 0;
-                  return (
-                    <div key={fg.id} className="space-y-1">
-                      <div className="flex items-center justify-between text-xs">
-                        <span className="font-medium text-slate-900 dark:text-white truncate">
-                          {fg.name}
-                        </span>
-                        <span className="font-mono text-teal-600 dark:text-teal-400">{pct}%</span>
-                      </div>
-                      <div className="h-1.5 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
-                        <div className="h-full bg-teal-500 rounded-full" style={{ width: `${pct}%` }} />
-                      </div>
-                      <p className="text-[11px] font-mono text-slate-500">
-                        {formatIDR(fg.currentAmount, true)} / {formatIDR(fg.targetAmount, true)}
-                      </p>
-                    </div>
-                  );
-                })}
-              </div>
-
-              <div className="grid grid-cols-3 gap-1.5 pt-2">
-                <input
-                  type="text"
-                  value={fgName}
-                  onChange={(e) => setFgName(e.target.value)}
-                  placeholder="Nama target"
-                  className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2 py-1.5 text-xs text-slate-900 dark:text-white"
-                />
-                <input
-                  type="number"
-                  value={fgCurrent}
-                  onChange={(e) => setFgCurrent(e.target.value)}
-                  placeholder="Terkumpul"
-                  className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2 py-1.5 text-xs font-mono text-slate-900 dark:text-white"
-                />
-                <div className="flex gap-1">
-                  <input
-                    type="number"
-                    value={fgTarget}
-                    onChange={(e) => setFgTarget(e.target.value)}
-                    placeholder="Target Rp"
-                    className="w-full min-w-0 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2 py-1.5 text-xs font-mono text-slate-900 dark:text-white"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (!fgName.trim() || Number(fgTarget) <= 0) return;
-                      updateFinanceState((p) => ({
-                        ...p,
-                        financialGoals: [
-                          ...p.financialGoals,
-                          {
-                            id: `fg-${Date.now()}`,
-                            name: fgName.trim(),
-                            currentAmount: Number(fgCurrent) || 0,
-                            targetAmount: Number(fgTarget),
-                            targetDate: '2028-12-31',
-                          },
-                        ],
-                      }));
-                      setFgName('');
-                      setFgCurrent('');
-                      setFgTarget('');
-                    }}
-                    className="p-1.5 rounded-lg bg-teal-600 text-white cursor-pointer shrink-0"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              </div>
-            </div>
-          </div>
+          )}
         </div>
       )}
+
+      <ConfirmDialog
+        open={Boolean(pendingDelete)}
+        title={pendingDelete?.kind === 'log' ? 'Hapus catatan aktivitas?' : 'Hapus tindakan ini?'}
+        description={`"${pendingDelete?.label || ''}" akan dihapus dari catatan Anda. Tindakan ini tidak bisa dibatalkan.`}
+        confirmLabel="Ya, Hapus"
+        onConfirm={handleConfirmDelete}
+        onCancel={() => setPendingDelete(null)}
+      />
     </div>
   );
 };

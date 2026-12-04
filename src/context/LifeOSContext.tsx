@@ -1,4 +1,12 @@
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import {
   auth,
@@ -8,10 +16,12 @@ import {
 } from '../firebase/client';
 import {
   deleteSingleDocFromFirestore,
+  getPendingSyncFlag,
   loadLocalState,
   loadUserStateFromFirestore,
   persistSingleDocToFirestore,
   saveLocalState,
+  setPendingSyncFlag,
   syncFullStateToFirestore,
   syncSnapshotCorrectionAtomic,
 } from '../firebase/repository';
@@ -20,7 +30,11 @@ import {
   createEmptyWorkspaceState,
   createSampleWorkspaceState,
 } from '../data/defaultData';
-import { evaluateOverallLifeKpi, validateDivisionWeights, type OverallKpiEvaluation } from '../engines/kpiEngine';
+import {
+  evaluateOverallLifeKpi,
+  validateDivisionWeights,
+  type OverallKpiEvaluation,
+} from '../engines/kpiEngine';
 import { analyzeLifeBalance, type LifeBalanceSummary } from '../engines/lifeBalanceEngine';
 import {
   buildTransactionDedupeKey,
@@ -29,6 +43,7 @@ import {
 } from '../engines/financialEngine';
 import { detectEarlyWarnings } from '../engines/earlyWarningEngine';
 import { correctLockedSnapshot, createMonthlySnapshot } from '../engines/snapshotEngine';
+import { mergeLocalAndCloudState, sanitizePhotoThumbnail } from '../engines/syncEngine';
 import type {
   AIRecommendation,
   AIRecommendationItem,
@@ -61,6 +76,9 @@ interface LifeOSContextValue {
   authUser: User | null;
   authReady: boolean;
   syncStatus: 'local' | 'syncing' | 'synced' | 'offline' | 'error';
+  pendingSync: boolean;
+  syncError: string | null;
+  lastSyncedAt: string | null;
   kpiEvaluation: OverallKpiEvaluation;
   lifeBalance: LifeBalanceSummary;
   monthlyFinance: FinancialSummary;
@@ -136,9 +154,15 @@ const LifeOSContext = createContext<LifeOSContextValue | null>(null);
 
 export const LifeOSProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [state, setState] = useState<LifeOSState>(() => loadLocalState());
+  const stateRef = useRef<LifeOSState>(state);
+  stateRef.current = state;
+
   const [authUser, setAuthUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
   const [syncStatus, setSyncStatus] = useState<LifeOSContextValue['syncStatus']>('local');
+  const [pendingSync, setPendingSync] = useState(false);
+  const [syncError, setSyncError] = useState<string | null>(null);
+  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
   const [geminiVerified, setGeminiVerified] = useState(false);
   const [toast, setToast] = useState<ToastNotice | null>(null);
 
@@ -164,12 +188,12 @@ export const LifeOSProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     }
   }, [state.profile.theme]);
 
-  // Persist local cache on every state update (offline-first)
+  // Persist local cache on every state update (per-user isolated, offline-first)
   useEffect(() => {
-    saveLocalState(state);
-  }, [state]);
+    saveLocalState(state, authUser?.uid);
+  }, [authUser?.uid, state]);
 
-  // Startup connection validation & Firebase Auth listener
+  // Startup connection validation & Firebase Auth listener with conflict-safe reconciliation
   useEffect(() => {
     testFirestoreConnection().then((res) => {
       if (res.offline) setSyncStatus('offline');
@@ -180,45 +204,110 @@ export const LifeOSProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       setAuthReady(true);
       if (!user) {
         setSyncStatus('local');
+        setPendingSync(false);
+        setSyncError(null);
         return;
       }
 
+      const localForUser = loadLocalState(user.uid);
+      const hadPending = getPendingSyncFlag(user.uid);
       setSyncStatus('syncing');
+      setSyncError(null);
+
       try {
         const cloudState = await loadUserStateFromFirestore(
           user.uid,
-          user.displayName || 'Pengguna Life OS',
+          user.displayName || 'Pengguna LIFORA',
           user.email || ''
         );
+
         if (cloudState) {
-          setState(cloudState);
+          const { merged, hasLocalNewer } = mergeLocalAndCloudState(
+            localForUser,
+            cloudState,
+            user.uid
+          );
+          setState(merged);
+          saveLocalState(merged, user.uid);
+
+          if (hasLocalNewer || hadPending) {
+            await syncFullStateToFirestore(merged, user.uid);
+            setPendingSyncFlag(user.uid, false);
+          }
+          setPendingSync(false);
+          setLastSyncedAt(new Date().toISOString());
+          setSyncStatus('synced');
         } else {
-          // First login: associate current local state with signed-in user and upload profile/divisions
-          setState((prev) => {
-            const migrated: LifeOSState = {
-              ...prev,
-              profile: {
-                ...prev.profile,
-                userId: user.uid,
-                displayName: user.displayName || prev.profile.displayName,
-                email: user.email || prev.profile.email,
-              },
-            };
-            syncFullStateToFirestore(migrated, user.uid).catch((e) =>
-              console.warn('Initial cloud sync note:', e)
-            );
-            return migrated;
-          });
+          // First cloud login: associate current local state with signed-in user and upload all collections
+          const migrated: LifeOSState = {
+            ...localForUser,
+            profile: {
+              ...localForUser.profile,
+              userId: user.uid,
+              displayName: user.displayName || localForUser.profile.displayName || 'Pengguna LIFORA',
+              email: user.email || localForUser.profile.email,
+              updatedAt: new Date().toISOString(),
+            },
+          };
+          setState(migrated);
+          saveLocalState(migrated, user.uid);
+          await syncFullStateToFirestore(migrated, user.uid);
+          setPendingSyncFlag(user.uid, false);
+          setPendingSync(false);
+          setLastSyncedAt(new Date().toISOString());
+          setSyncStatus('synced');
         }
-        setSyncStatus('synced');
       } catch (err) {
-        console.error('Cloud load error:', err);
-        setSyncStatus('offline');
+        console.error('Cloud load/sync error:', err);
+        // Keep user's scoped local state accessible offline
+        if (localForUser.profile.userId === user.uid || localForUser.profile.userId === 'local-user') {
+          setState(localForUser);
+        }
+        setPendingSync(true);
+        setPendingSyncFlag(user.uid, true);
+        setSyncError('Tidak dapat terhubung ke cloud saat ini. Data tetap aman di perangkat Anda.');
+        setSyncStatus(navigator.onLine ? 'error' : 'offline');
       }
     });
 
     return () => unsub();
   }, []);
+
+  // Automatic reconnection sync when returning online
+  useEffect(() => {
+    const handleOnline = async () => {
+      if (!authUser) return;
+      const shouldPush = pendingSync || getPendingSyncFlag(authUser.uid) || syncStatus === 'offline' || syncStatus === 'error';
+      if (!shouldPush) return;
+
+      setSyncStatus('syncing');
+      setSyncError(null);
+      try {
+        await syncFullStateToFirestore(stateRef.current, authUser.uid);
+        setPendingSync(false);
+        setPendingSyncFlag(authUser.uid, false);
+        setLastSyncedAt(new Date().toISOString());
+        setSyncStatus('synced');
+        showToast('success', 'Koneksi pulih. Perubahan lokal berhasil disinkronkan ke cloud LIFORA.');
+      } catch {
+        setPendingSync(true);
+        setPendingSyncFlag(authUser.uid, true);
+        setSyncError('Sinkronisasi otomatis gagal. Ketuk Sinkronkan di Pengaturan untuk mencoba lagi.');
+        setSyncStatus('error');
+      }
+    };
+
+    const handleOffline = () => {
+      if (authUser) setSyncStatus('offline');
+    };
+
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, [authUser, pendingSync, showToast, syncStatus]);
 
   const kpiEvaluation = useMemo(
     () => evaluateOverallLifeKpi(state.divisions, state.kpis, state.activePeriod, state.snapshots),
@@ -247,31 +336,52 @@ export const LifeOSProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     [alerts]
   );
 
+  const markPendingOffline = useCallback((uid: string, message?: string) => {
+    setPendingSync(true);
+    setPendingSyncFlag(uid, true);
+    setSyncStatus(navigator.onLine ? 'error' : 'offline');
+    if (message) setSyncError(message);
+  }, []);
+
   const bgSyncDoc = useCallback(
     (subcollection: string, docId: string, payload: Record<string, unknown>) => {
       if (!authUser) return;
       setSyncStatus('syncing');
       persistSingleDocToFirestore(authUser.uid, subcollection, docId, payload)
-        .then(() => setSyncStatus('synced'))
-        .catch(() => setSyncStatus('offline'));
+        .then(() => {
+          setSyncError(null);
+          setLastSyncedAt(new Date().toISOString());
+          if (!getPendingSyncFlag(authUser.uid)) {
+            setSyncStatus('synced');
+          }
+        })
+        .catch(() => {
+          markPendingOffline(
+            authUser.uid,
+            'Beberapa perubahan belum tersinkron ke cloud dan akan dikirim ulang saat koneksi stabil.'
+          );
+        });
     },
-    [authUser]
+    [authUser, markPendingOffline]
   );
 
   const bgDeleteDoc = useCallback(
     (subcollection: string, docId: string) => {
       if (!authUser) return;
-      deleteSingleDocFromFirestore(authUser.uid, subcollection, docId).catch(() =>
-        setSyncStatus('offline')
-      );
+      deleteSingleDocFromFirestore(authUser.uid, subcollection, docId).catch(() => {
+        markPendingOffline(
+          authUser.uid,
+          'Penghapusan lokal menunggu sinkronisasi cloud.'
+        );
+      });
     },
-    [authUser]
+    [authUser, markPendingOffline]
   );
 
   const handleGoogleSignIn = useCallback(async () => {
     try {
       await signInWithGoogle();
-      showToast('success', 'Berhasil masuk dengan akun Google. Data disinkronkan ke cloud.');
+      showToast('success', 'Berhasil masuk ke LIFORA dengan akun Google. Data sedang disinkronkan.');
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Gagal masuk ke Google.';
       showToast('error', `Autentikasi gagal: ${msg}`);
@@ -280,25 +390,37 @@ export const LifeOSProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   const handleSignOut = useCallback(async () => {
     await signOutUser();
+    // Isolate local session cleanly on sign-out so previous account data is never exposed to next user
+    const cleanLocal = loadLocalState('local-user');
+    setState(cleanLocal.profile.userId === 'local-user' ? cleanLocal : createEmptyWorkspaceState());
     setSyncStatus('local');
-    showToast('info', 'Anda telah keluar. Aplikasi tetap berfungsi dalam mode offline lokal.');
+    setPendingSync(false);
+    setSyncError(null);
+    showToast('info', 'Anda telah keluar dari akun Google. LIFORA tetap siap digunakan secara lokal.');
   }, [showToast]);
 
   const syncNow = useCallback(async () => {
     if (!authUser) {
-      showToast('info', 'Masuk dengan Google terlebih dahulu untuk sinkronisasi Cloud Firestore.');
+      showToast('info', 'Masuk dengan Google terlebih dahulu untuk menyinkronkan data ke cloud LIFORA.');
       return;
     }
     setSyncStatus('syncing');
+    setSyncError(null);
     try {
       await syncFullStateToFirestore(state, authUser.uid);
+      setPendingSync(false);
+      setPendingSyncFlag(authUser.uid, false);
+      setLastSyncedAt(new Date().toISOString());
       setSyncStatus('synced');
-      showToast('success', 'Sinkronisasi profil, divisi, dan neraca ke Cloud Firestore berhasil.');
+      showToast('success', 'Seluruh catatan LIFORA berhasil disinkronkan ke cloud.');
     } catch {
-      setSyncStatus('error');
-      showToast('error', 'Sinkronisasi cloud gagal; perubahan tetap aman di penyimpanan lokal.');
+      markPendingOffline(
+        authUser.uid,
+        'Sinkronisasi cloud gagal. Perubahan Anda tetap aman tersimpan di perangkat ini.'
+      );
+      showToast('error', 'Sinkronisasi cloud gagal; data tetap aman di penyimpanan lokal.');
     }
-  }, [authUser, state, showToast]);
+  }, [authUser, markPendingOffline, showToast, state]);
 
   const setActivePeriod = useCallback((period: string) => {
     setState((prev) => {
@@ -331,13 +453,21 @@ export const LifeOSProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         };
         const nextState = { ...prev, profile: nextProfile };
         if (authUser) {
-          syncFullStateToFirestore(nextState, authUser.uid).catch(() => setSyncStatus('offline'));
+          syncFullStateToFirestore(nextState, authUser.uid)
+            .then(() => {
+              setSyncStatus('synced');
+              setSyncError(null);
+              setLastSyncedAt(new Date().toISOString());
+            })
+            .catch(() =>
+              markPendingOffline(authUser.uid, 'Perubahan profil tersimpan lokal dan menunggu sinkronisasi.')
+            );
         }
         return nextState;
       });
-      showToast('success', 'Pengaturan profil berhasil disimpan.');
+      showToast('success', 'Pengaturan profil LIFORA berhasil disimpan.');
     },
-    [authUser, showToast]
+    [authUser, markPendingOffline, showToast]
   );
 
   const loadSampleData = useCallback(() => {
@@ -347,7 +477,11 @@ export const LifeOSProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     const sample = createSampleWorkspaceState(uid, name, email);
     sample.profile.theme = state.profile.theme;
     setState(sample);
-    showToast('success', 'Data contoh realistis Bahasa Indonesia berhasil dimuat.');
+    if (authUser) {
+      setPendingSync(true);
+      setPendingSyncFlag(authUser.uid, true);
+    }
+    showToast('success', 'Data contoh LIFORA berhasil dimuat.');
   }, [authUser, state.profile.theme, state.profile.userId, showToast]);
 
   const resetEmptyWorkspace = useCallback(() => {
@@ -357,7 +491,7 @@ export const LifeOSProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     const empty = createEmptyWorkspaceState(uid, name, email);
     empty.profile.theme = state.profile.theme;
     setState(empty);
-    showToast('info', 'Ruang kerja dibersihkan ke kondisi kosong (siap diisi dari nol).');
+    showToast('info', 'Ruang kerja lokal dibersihkan ke kondisi kosong.');
   }, [authUser, state.profile.displayName, state.profile.email, state.profile.theme, state.profile.userId, showToast]);
 
   const updateDivisionWeights = useCallback(
@@ -383,7 +517,7 @@ export const LifeOSProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           })
         );
       }
-      showToast('success', 'Bobot 7 divisi kehidupan diperbarui (total tepat 100%).');
+      showToast('success', 'Bobot 7 aspek kehidupan diperbarui (total tepat 100%).');
       return { ok: true };
     },
     [authUser, bgSyncDoc, showToast, state.divisions]
@@ -426,7 +560,7 @@ export const LifeOSProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     (id: string) => {
       setState((prev) => ({ ...prev, kpis: prev.kpis.filter((k) => k.id !== id) }));
       bgDeleteDoc('kpis', id);
-      showToast('info', 'Indikator KPI dihapus.');
+      showToast('info', 'Indikator perkembangan dihapus.');
     },
     [bgDeleteDoc, showToast]
   );
@@ -459,7 +593,7 @@ export const LifeOSProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         progress: item.progress,
         linkedGoalIds: item.linkedGoalIds.slice(0, 30),
       });
-      showToast('success', 'Visi 10 tahun berhasil disimpan.');
+      showToast('success', 'Visi jangka panjang berhasil disimpan.');
     },
     [bgSyncDoc, showToast, state.profile.userId]
   );
@@ -511,7 +645,7 @@ export const LifeOSProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         evidence: item.evidence,
         dependencyIds: item.dependencyIds.slice(0, 20),
       });
-      showToast('success', 'Tujuan strategis berhasil disimpan.');
+      showToast('success', 'Target utama berhasil disimpan.');
     },
     [bgSyncDoc, showToast, state.profile.userId]
   );
@@ -533,7 +667,7 @@ export const LifeOSProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     (id: string) => {
       setState((prev) => ({ ...prev, goals: prev.goals.filter((g) => g.id !== id) }));
       bgDeleteDoc('goals', id);
-      showToast('info', 'Tujuan dihapus.');
+      showToast('info', 'Target dihapus.');
     },
     [bgDeleteDoc, showToast]
   );
@@ -547,7 +681,7 @@ export const LifeOSProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         return {
           ok: false,
           error:
-            'Batas prioritas tercapai: maksimal 3 aksi prioritas utama aktif pada satu waktu agar fokus tetap terjaga.',
+            'Batas prioritas tercapai: maksimal 3 prioritas utama aktif pada satu waktu agar fokus tetap terjaga.',
         };
       }
 
@@ -595,8 +729,10 @@ export const LifeOSProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const addDailyLog = useCallback(
     (log: Omit<DailyLog, 'id' | 'userId' | 'createdAt' | 'updatedAt'>) => {
       const now = new Date().toISOString();
+      const safePhoto = sanitizePhotoThumbnail(log.photoThumbnail);
       const item: DailyLog = {
         ...log,
+        photoThumbnail: safePhoto,
         id: `log-${Date.now()}`,
         userId: state.profile.userId,
         createdAt: now,
@@ -615,9 +751,9 @@ export const LifeOSProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         mood: item.mood,
         satisfaction: item.satisfaction,
         notes: item.notes,
-        photoThumbnail: item.photoThumbnail || null,
+        photoThumbnail: safePhoto || null,
       });
-      showToast('success', 'Aktivitas harian tercatat.');
+      showToast('success', 'Aktivitas harian berhasil dicatat.');
     },
     [bgSyncDoc, showToast, state.profile.userId]
   );
@@ -783,7 +919,7 @@ export const LifeOSProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         correctionCount: 0,
         summaryNote: snap.summaryNote,
       });
-      showToast('success', `Snapshot periode ${snap.period} berhasil dikunci (immutable).`);
+      showToast('success', `Rekap bulanan periode ${snap.period} berhasil dikunci.`);
       return { ok: true };
     },
     [bgSyncDoc, showToast, state]
@@ -803,7 +939,7 @@ export const LifeOSProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       reason: string
     ): { ok: boolean; error?: string } => {
       const target = state.snapshots.find((s) => s.period === period);
-      if (!target) return { ok: false, error: 'Snapshot periode tidak ditemukan.' };
+      if (!target) return { ok: false, error: 'Rekap bulanan periode tersebut tidak ditemukan.' };
       const res = correctLockedSnapshot(target, fieldPath, newValue, reason);
       if (!res.success || !res.updatedSnapshot || !res.auditRecord) {
         return { ok: false, error: res.error };
@@ -816,13 +952,13 @@ export const LifeOSProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       }));
       if (authUser) {
         syncSnapshotCorrectionAtomic(authUser.uid, updatedSnapshot, auditRecord).catch(() =>
-          setSyncStatus('offline')
+          markPendingOffline(authUser.uid, 'Koreksi rekap tersimpan lokal dan menunggu sinkronisasi.')
         );
       }
-      showToast('success', `Koreksi historis ${period} tersimpan beserta rekam audit.`);
+      showToast('success', `Koreksi rekap ${period} tersimpan beserta catatan audit.`);
       return { ok: true };
     },
-    [authUser, showToast, state.snapshots]
+    [authUser, markPendingOffline, showToast, state.snapshots]
   );
 
   const setAlertStatus = useCallback(
@@ -944,15 +1080,46 @@ export const LifeOSProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     };
   }, [alerts, kpiEvaluation, lifeBalance, monthlyFinance, state]);
 
+  const getAdvisorAuthHeaders = useCallback(async (): Promise<
+    { ok: true; headers: Record<string, string> } | { ok: false; error: string }
+  > => {
+    if (!authUser) {
+      return {
+        ok: false,
+        error: 'Masuk dengan akun Google terlebih dahulu untuk menggunakan AI Advisor LIFORA.',
+      };
+    }
+    try {
+      const idToken = await authUser.getIdToken();
+      return {
+        ok: true,
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+      };
+    } catch {
+      return {
+        ok: false,
+        error: 'Sesi login Anda perlu diperbarui. Silakan masuk kembali dengan akun Google.',
+      };
+    }
+  }, [authUser]);
+
   const runAdvisorAnalysis = useCallback(
     async (
       mode: AdvisorMode,
       scenarioAssumptions?: Record<string, unknown>
     ): Promise<{ ok: boolean; recommendation?: AIRecommendation; error?: string }> => {
+      const authHeaders = await getAdvisorAuthHeaders();
+      if (!authHeaders.ok) {
+        return { ok: false, error: authHeaders.error };
+      }
+
       try {
         const res = await fetch('/api/advisor/analyze', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: authHeaders.headers,
           body: JSON.stringify({
             mode,
             contextSnapshot: buildAdvisorContextSnapshot(),
@@ -974,7 +1141,7 @@ export const LifeOSProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           id: `ai-${mode}-${Date.now()}`,
           userId: state.profile.userId,
           mode,
-          title: String(r.title || 'Analisis Strategis'),
+          title: String(r.title || 'Analisis LIFORA'),
           summary: String(r.summary || ''),
           confidenceLevel: conf,
           facts: Array.isArray(r.facts) ? r.facts : [],
@@ -1005,15 +1172,21 @@ export const LifeOSProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         return { ok: false, error: msg };
       }
     },
-    [bgSyncDoc, buildAdvisorContextSnapshot, state.profile.userId]
+    [bgSyncDoc, buildAdvisorContextSnapshot, getAdvisorAuthHeaders, state.profile.userId]
   );
 
   const sendAdvisorChat = useCallback(
     async (message: string): Promise<{ ok: boolean; error?: string }> => {
+      const authHeaders = await getAdvisorAuthHeaders();
+      if (!authHeaders.ok) {
+        return { ok: false, error: authHeaders.error };
+      }
+
+      const trimmed = message.trim();
       const userMsg: AdvisorChatMessage = {
         id: `msg-u-${Date.now()}`,
         role: 'user',
-        content: message.trim(),
+        content: trimmed,
         timestamp: new Date().toISOString(),
       };
 
@@ -1025,16 +1198,16 @@ export const LifeOSProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       try {
         const res = await fetch('/api/advisor/chat', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: authHeaders.headers,
           body: JSON.stringify({
-            message: message.trim(),
+            message: trimmed,
             history: state.chatHistory.slice(-8).map((m) => ({ role: m.role, content: m.content })),
             contextSnapshot: buildAdvisorContextSnapshot(),
           }),
         });
         const data = await res.json();
         if (!res.ok || !data.ok) {
-          return { ok: false, error: data.error || 'Gagal mendapatkan balasan Advisor.' };
+          return { ok: false, error: data.error || 'Gagal mendapatkan balasan AI Advisor.' };
         }
 
         const assistantMsg: AdvisorChatMessage = {
@@ -1059,7 +1232,7 @@ export const LifeOSProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         };
       }
     },
-    [buildAdvisorContextSnapshot, state.chatHistory]
+    [buildAdvisorContextSnapshot, getAdvisorAuthHeaders, state.chatHistory]
   );
 
   const adoptRecommendationToAction = useCallback(
@@ -1086,12 +1259,12 @@ export const LifeOSProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         deadline,
         isTopPriority: false,
         status: 'todo',
-        notes: `Diadopsi dari AI Strategic Life Advisor (${item.title}). Data pendukung: ${item.supportingData}`,
+        notes: `Diadopsi dari AI Advisor LIFORA (${item.title}). Data pendukung: ${item.supportingData}`,
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
       });
       if (res.ok) {
-        showToast('success', 'Rekomendasi ditambahkan ke Action Planner (dengan persetujuan Anda).');
+        showToast('success', 'Saran ditambahkan ke Daftar Tindakan (atas persetujuan Anda).');
       }
       return res;
     },
@@ -1103,6 +1276,9 @@ export const LifeOSProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     authUser,
     authReady,
     syncStatus,
+    pendingSync,
+    syncError,
+    lastSyncedAt,
     kpiEvaluation,
     lifeBalance,
     monthlyFinance,

@@ -1,10 +1,12 @@
-import React, { useState } from 'react';
+import React, { Suspense, lazy, useState } from 'react';
 import {
+  AlertCircle,
   CalendarCheck,
-  Compass,
   LayoutDashboard,
+  Loader2,
   Moon,
   Plus,
+  RefreshCw,
   Settings,
   Sparkles,
   Sun,
@@ -14,12 +16,8 @@ import {
 } from 'lucide-react';
 import { LifeOSProvider, useLifeOS } from './context/LifeOSContext';
 import { HomeView } from './views/HomeView';
-import { DailyLogView } from './views/DailyLogView';
-import { ProgressView } from './views/ProgressView';
-import { FinanceView } from './views/FinanceView';
-import { AIAdvisorView } from './views/AIAdvisorView';
-import { SettingsView } from './views/SettingsView';
 import { QuickInputSheet } from './components/QuickInputSheet';
+import { LiforaLogo } from './components/LiforaLogo';
 import { formatPeriodLabel } from './components/UXHelpers';
 import {
   AppErrorBoundary,
@@ -28,7 +26,25 @@ import {
 } from './components/SystemShellControls';
 import type { AppTab, QuickInputMode } from './types/navigation';
 
-const ONBOARDING_STORAGE_KEY = 'lifeos_onboarding_dismissed_v1';
+// Route-level code splitting for faster initial Android load
+const DailyLogView = lazy(() =>
+  import('./views/DailyLogView').then((m) => ({ default: m.DailyLogView }))
+);
+const ProgressView = lazy(() =>
+  import('./views/ProgressView').then((m) => ({ default: m.ProgressView }))
+);
+const FinanceView = lazy(() =>
+  import('./views/FinanceView').then((m) => ({ default: m.FinanceView }))
+);
+const AIAdvisorView = lazy(() =>
+  import('./views/AIAdvisorView').then((m) => ({ default: m.AIAdvisorView }))
+);
+const SettingsView = lazy(() =>
+  import('./views/SettingsView').then((m) => ({ default: m.SettingsView }))
+);
+
+const ONBOARDING_STORAGE_KEY = 'lifora_onboarding_dismissed_v1';
+const LEGACY_ONBOARDING_KEY = 'lifeos_onboarding_dismissed_v1';
 
 const NAV_ITEMS: Array<{
   id: Exclude<AppTab, 'pengaturan'>;
@@ -55,16 +71,34 @@ const PERIOD_OPTIONS = [
 
 function readInitialOnboarding(): boolean {
   try {
-    return localStorage.getItem(ONBOARDING_STORAGE_KEY) !== '1';
+    const current = localStorage.getItem(ONBOARDING_STORAGE_KEY);
+    if (current === '1') return false;
+    const legacy = localStorage.getItem(LEGACY_ONBOARDING_KEY);
+    if (legacy === '1') {
+      localStorage.setItem(ONBOARDING_STORAGE_KEY, '1');
+      return false;
+    }
+    return true;
   } catch {
     return true;
   }
 }
 
-const LifeOSShell: React.FC = () => {
+const ViewLoadingFallback: React.FC = () => (
+  <div className="py-20 flex flex-col items-center justify-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+    <Loader2 className="w-5 h-5 animate-spin text-teal-600 dark:text-teal-400" />
+    <span>Memuat halaman LIFORA...</span>
+  </div>
+);
+
+const LiforaShell: React.FC = () => {
   const {
     state,
     authUser,
+    syncStatus,
+    pendingSync,
+    syncError,
+    syncNow,
     activeAlertsCount,
     toast,
     clearToast,
@@ -106,6 +140,7 @@ const LifeOSShell: React.FC = () => {
     setShowOnboarding(true);
     try {
       localStorage.removeItem(ONBOARDING_STORAGE_KEY);
+      localStorage.removeItem(LEGACY_ONBOARDING_KEY);
     } catch {
       // Ignore storage quota errors
     }
@@ -117,12 +152,15 @@ const LifeOSShell: React.FC = () => {
       {/* Desktop Left Sidebar — 5 Simple Main Menus */}
       <aside className="hidden lg:flex lg:flex-col lg:w-64 lg:fixed lg:inset-y-0 border-r border-slate-200 dark:border-slate-800/90 bg-white dark:bg-[#0E1629] z-30">
         <div className="h-16 px-5 flex items-center gap-2.5 border-b border-slate-100 dark:border-slate-800/80">
-          <div className="w-8 h-8 rounded-lg bg-slate-900 dark:bg-teal-500/15 border border-slate-800 dark:border-teal-500/30 flex items-center justify-center shrink-0">
-            <Compass className="w-4 h-4 text-teal-400" />
+          <LiforaLogo size="md" />
+          <div className="min-w-0">
+            <span className="block font-display text-sm font-bold tracking-[0.06em] text-slate-900 dark:text-white leading-none">
+              LIFORA
+            </span>
+            <span className="block text-[10px] text-slate-500 dark:text-slate-400 truncate mt-0.5">
+              Live Better. Stay Balanced.
+            </span>
           </div>
-          <span className="font-display text-sm font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap">
-            PERSONAL LIFE OS
-          </span>
         </div>
 
         <div className="px-3 pt-4 pb-2">
@@ -184,7 +222,13 @@ const LifeOSShell: React.FC = () => {
                 {state.profile.displayName}
               </p>
               <p className="text-[11px] text-slate-500 truncate">
-                {authUser ? 'Sinkronisasi Cloud Aktif' : 'Profil & Pengaturan'}
+                {authUser
+                  ? syncStatus === 'error'
+                    ? 'Sinkronisasi perlu dicoba ulang'
+                    : pendingSync
+                      ? 'Menunggu sinkronisasi cloud'
+                      : 'Cloud Sync Aktif'
+                  : 'Profil & Pengaturan'}
               </p>
             </div>
           </button>
@@ -196,12 +240,14 @@ const LifeOSShell: React.FC = () => {
         {/* Compact Sticky Top Bar (<= 56px to respect <= 15% mobile sticky cap with bottom nav) */}
         <header className="sticky top-0 z-30 h-14 border-b border-slate-200/80 dark:border-slate-800/80 bg-white/95 dark:bg-[#0B1120]/95 backdrop-blur-md px-3 sm:px-6 lg:px-8 flex items-center justify-between gap-2">
           <div className="flex items-center gap-2 min-w-0">
-            <Compass className="w-4 h-4 text-teal-500 lg:hidden shrink-0" />
-            <span className="font-display text-xs sm:text-sm font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap lg:hidden">
-              LIFE OS
+            <span className="lg:hidden inline-flex items-center gap-2">
+              <LiforaLogo size="sm" />
+              <span className="font-display text-xs sm:text-sm font-bold tracking-[0.06em] text-slate-900 dark:text-white whitespace-nowrap">
+                LIFORA
+              </span>
             </span>
             <span className="hidden lg:inline text-xs text-slate-500 dark:text-slate-400 truncate">
-              Asisten Kehidupan Pribadi · {formatPeriodLabel(state.activePeriod)}
+              LIFORA — Live Better. Stay Balanced. Build Your Future.
             </span>
           </div>
 
@@ -221,7 +267,7 @@ const LifeOSShell: React.FC = () => {
               aria-label="Pilih Bulan"
               value={state.activePeriod}
               onChange={(e) => setActivePeriod(e.target.value)}
-              className="min-h-[40px] max-w-[118px] sm:max-w-none rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 px-2 sm:px-2.5 text-xs text-slate-800 dark:text-slate-200 cursor-pointer"
+              className="min-h-[40px] max-w-[116px] sm:max-w-none rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 px-2 sm:px-2.5 text-xs text-slate-800 dark:text-slate-200 cursor-pointer"
             >
               {PERIOD_OPTIONS.map((p) => (
                 <option key={p} value={p}>
@@ -262,6 +308,29 @@ const LifeOSShell: React.FC = () => {
           </div>
         </header>
 
+        {/* Visible Sync Failure / Pending Notice (never fails silently) */}
+        {authUser && (syncStatus === 'error' || (pendingSync && syncStatus !== 'syncing')) && (
+          <div
+            role="status"
+            className="border-b border-amber-500/30 bg-amber-500/10 px-4 sm:px-6 lg:px-8 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-800 dark:text-amber-200"
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <AlertCircle className="w-4 h-4 shrink-0 text-amber-600 dark:text-amber-400" />
+              <span className="truncate sm:whitespace-normal">
+                {syncError || 'Ada perubahan lokal yang belum tersinkron ke cloud LIFORA.'}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={syncNow}
+              className="min-h-[34px] inline-flex items-center gap-1.5 px-3 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-medium shrink-0 cursor-pointer"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              Sinkronkan
+            </button>
+          </div>
+        )}
+
         {/* Scrollable Workspace */}
         <main className="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 py-5 sm:py-6 pb-24 lg:pb-10">
           {activeTab === 'beranda' && (
@@ -272,23 +341,35 @@ const LifeOSShell: React.FC = () => {
               onOpenQuickInput={handleOpenQuickInput}
             />
           )}
-          {activeTab === 'aktivitas' && (
-            <DailyLogView
-              initialSubTab={subTab}
-              onOpenQuickInput={() => handleOpenQuickInput('activity')}
-            />
+          {activeTab !== 'beranda' && (
+            <Suspense fallback={<ViewLoadingFallback />}>
+              {activeTab === 'aktivitas' && (
+                <DailyLogView
+                  initialSubTab={subTab}
+                  onOpenQuickInput={() => handleOpenQuickInput('activity')}
+                />
+              )}
+              {activeTab === 'perkembangan' && <ProgressView initialSubTab={subTab} />}
+              {activeTab === 'keuangan' && (
+                <FinanceView onOpenQuickFinance={() => handleOpenQuickInput('finance')} />
+              )}
+              {activeTab === 'advisor' && <AIAdvisorView />}
+              {activeTab === 'pengaturan' && (
+                <SettingsView
+                  onBack={() => handleNavigate(previousTab)}
+                  onReplayOnboarding={handleReplayOnboarding}
+                />
+              )}
+            </Suspense>
           )}
-          {activeTab === 'perkembangan' && <ProgressView initialSubTab={subTab} />}
-          {activeTab === 'keuangan' && (
-            <FinanceView onOpenQuickFinance={() => handleOpenQuickInput('finance')} />
-          )}
-          {activeTab === 'advisor' && <AIAdvisorView />}
-          {activeTab === 'pengaturan' && (
-            <SettingsView
-              onBack={() => handleNavigate(previousTab)}
-              onReplayOnboarding={handleReplayOnboarding}
-            />
-          )}
+
+          {/* Minimal Calm Brand Footer */}
+          <footer className="mt-10 pt-5 border-t border-slate-200/70 dark:border-slate-800/70 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+            <span className="font-medium text-slate-600 dark:text-slate-300">
+              LIFORA — Live Better. Stay Balanced. Build Your Future.
+            </span>
+            <span>Simple on the surface. Intelligent underneath.</span>
+          </footer>
         </main>
       </div>
 
@@ -373,7 +454,7 @@ export default function App() {
   return (
     <AppErrorBoundary>
       <LifeOSProvider>
-        <LifeOSShell />
+        <LiforaShell />
       </LifeOSProvider>
     </AppErrorBoundary>
   );

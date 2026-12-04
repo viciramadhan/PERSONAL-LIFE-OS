@@ -9,9 +9,11 @@ import {
   setDoc,
   where,
   writeBatch,
+  type DocumentData,
   type Timestamp,
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from './client';
+import { sanitizePhotoThumbnail } from '../engines/syncEngine';
 import type {
   AIRecommendation,
   ActionPlan,
@@ -30,7 +32,10 @@ import type {
 } from '../types/lifeos';
 import { createSampleWorkspaceState, DIVISION_META } from '../data/defaultData';
 
-const LOCAL_STORAGE_KEY = 'personal_life_os_state_v1';
+export const LIFORA_STORAGE_KEY = 'lifora_state_v1';
+export const LEGACY_STORAGE_KEY = 'personal_life_os_state_v1';
+const USER_STORAGE_PREFIX = 'lifora_state_user_';
+const PENDING_SYNC_PREFIX = 'lifora_pending_sync_';
 
 function toIsoString(value: unknown): string {
   if (typeof value === 'string') return value;
@@ -40,13 +45,63 @@ function toIsoString(value: unknown): string {
   return new Date().toISOString();
 }
 
-export function loadLocalState(): LifeOSState {
+function getStorageKey(userId?: string): string {
+  if (userId && userId !== 'local-user') {
+    return `${USER_STORAGE_PREFIX}${userId}`;
+  }
+  return LIFORA_STORAGE_KEY;
+}
+
+function parseStoredState(raw: string | null): LifeOSState | null {
+  if (!raw) return null;
   try {
-    const raw = localStorage.getItem(LOCAL_STORAGE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw) as LifeOSState;
-      if (parsed && parsed.profile && Array.isArray(parsed.divisions)) {
-        return parsed;
+    const parsed = JSON.parse(raw) as LifeOSState;
+    if (parsed && parsed.profile && Array.isArray(parsed.divisions)) {
+      return parsed;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+/**
+ * Loads local state with automatic backward-compatible migration from PERSONAL-LIFE-OS keys.
+ * Supports per-user scoped caches so multiple accounts on the same device never mix data.
+ */
+export function loadLocalState(userId?: string): LifeOSState {
+  try {
+    if (userId && userId !== 'local-user') {
+      const scoped = parseStoredState(localStorage.getItem(getStorageKey(userId)));
+      if (scoped) return scoped;
+    }
+
+    const liforaStored = parseStoredState(localStorage.getItem(LIFORA_STORAGE_KEY));
+    if (liforaStored) {
+      // Only reuse anonymous/same-user local cache; never leak another signed-in user's cache
+      if (
+        !userId ||
+        liforaStored.profile.userId === 'local-user' ||
+        liforaStored.profile.userId === userId
+      ) {
+        return liforaStored;
+      }
+    }
+
+    // Safe one-way migration from legacy PERSONAL-LIFE-OS localStorage key
+    const legacyStored = parseStoredState(localStorage.getItem(LEGACY_STORAGE_KEY));
+    if (legacyStored) {
+      try {
+        localStorage.setItem(LIFORA_STORAGE_KEY, JSON.stringify(legacyStored));
+      } catch {
+        // Ignore quota warnings during migration
+      }
+      if (
+        !userId ||
+        legacyStored.profile.userId === 'local-user' ||
+        legacyStored.profile.userId === userId
+      ) {
+        return legacyStored;
       }
     }
   } catch (err) {
@@ -55,11 +110,31 @@ export function loadLocalState(): LifeOSState {
   return createSampleWorkspaceState();
 }
 
-export function saveLocalState(state: LifeOSState): void {
+export function saveLocalState(state: LifeOSState, userId?: string): void {
   try {
-    localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(state));
+    const effectiveUid = userId || state.profile.userId;
+    const key = getStorageKey(effectiveUid);
+    localStorage.setItem(key, JSON.stringify(state));
   } catch (err) {
     console.warn('Gagal menyimpan ke localStorage:', err);
+  }
+}
+
+export function getPendingSyncFlag(userId: string): boolean {
+  try {
+    return localStorage.getItem(`${PENDING_SYNC_PREFIX}${userId}`) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function setPendingSyncFlag(userId: string, pending: boolean): void {
+  try {
+    const key = `${PENDING_SYNC_PREFIX}${userId}`;
+    if (pending) localStorage.setItem(key, '1');
+    else localStorage.removeItem(key);
+  } catch {
+    // Ignore storage quota errors
   }
 }
 
@@ -78,7 +153,7 @@ export async function loadUserStateFromFirestore(
     const p = profileSnap.data();
     const profile: UserProfile = {
       userId,
-      displayName: String(p.displayName || fallbackName || 'Pengguna Life OS'),
+      displayName: String(p.displayName || fallbackName || 'Pengguna LIFORA'),
       email: String(p.email || fallbackEmail || ''),
       currency: String(p.currency || 'IDR'),
       theme: p.theme === 'light' ? 'light' : 'dark',
@@ -230,7 +305,7 @@ export async function loadUserStateFromFirestore(
       mood: Number(d.mood || 3),
       satisfaction: Number(d.satisfaction || 3),
       notes: String(d.notes || ''),
-      photoThumbnail: d.photoThumbnail ? String(d.photoThumbnail) : undefined,
+      photoThumbnail: sanitizePhotoThumbnail(d.photoThumbnail ? String(d.photoThumbnail) : undefined),
       createdAt: toIsoString(d.createdAt),
       updatedAt: toIsoString(d.updatedAt),
     }));
@@ -368,14 +443,44 @@ export async function loadUserStateFromFirestore(
   }
 }
 
+interface PendingBatchOp {
+  subcollection: string;
+  docId: string;
+  data: DocumentData;
+  createOnly?: boolean;
+}
+
+async function fetchExistingCreatedAtMap(
+  userId: string,
+  subcollection: string
+): Promise<Map<string, unknown>> {
+  const map = new Map<string, unknown>();
+  try {
+    const q = query(collection(db, 'users', userId, subcollection), where('userId', '==', userId));
+    const snap = await getDocs(q);
+    for (const d of snap.docs) {
+      map.set(d.id, d.data().createdAt);
+    }
+  } catch {
+    // Empty subcollection or first sync
+  }
+  return map;
+}
+
+/**
+ * Full, rule-compliant synchronization of ALL user collections to Cloud Firestore.
+ * - Preserves existing `createdAt` timestamps to satisfy strict Firestore update rules.
+ * - Never overwrites already-locked snapshots or append-only audit records.
+ * - Commits safely in bounded batches (<= 350 writes per batch).
+ */
 export async function syncFullStateToFirestore(state: LifeOSState, userId: string): Promise<void> {
-  // Step 1: Ensure root profile exists first (satisfies parent exists() check in rules)
+  // Step 1: Ensure root profile exists first (satisfies parent exists() check in firestore.rules)
   const profileRef = doc(db, 'users', userId);
   try {
     const existing = await getDoc(profileRef);
     const profilePayload = {
       userId,
-      displayName: state.profile.displayName.slice(0, 120) || 'Pengguna Life OS',
+      displayName: state.profile.displayName.slice(0, 120) || 'Pengguna LIFORA',
       email: (state.profile.email || '').slice(0, 200),
       currency: (state.profile.currency || 'IDR').slice(0, 12),
       theme: state.profile.theme,
@@ -390,40 +495,302 @@ export async function syncFullStateToFirestore(state: LifeOSState, userId: strin
     handleFirestoreError(err, OperationType.WRITE, `users/${userId}`);
   }
 
-  // Step 2: Sync divisions & financeState cleanly in small batches
-  const batch = writeBatch(db);
+  // Step 2: Fetch existing createdAt timestamps per subcollection so updates strictly preserve createdAt
+  const subcollections = [
+    'divisions',
+    'financeState',
+    'kpis',
+    'visions',
+    'goals',
+    'actions',
+    'dailyLogs',
+    'transactions',
+    'balanceAssessments',
+    'snapshots',
+    'auditRecords',
+    'aiRecommendations',
+  ] as const;
+
+  const existingMapsList = await Promise.all(
+    subcollections.map((sub) => fetchExistingCreatedAtMap(userId, sub))
+  );
+  const existingMaps = new Map<string, Map<string, unknown>>();
+  subcollections.forEach((sub, idx) => existingMaps.set(sub, existingMapsList[idx]));
+
+  const ops: PendingBatchOp[] = [];
+
   for (const div of state.divisions) {
-    const ref = doc(db, 'users', userId, 'divisions', div.id);
-    batch.set(ref, {
-      id: div.id,
-      userId,
-      name: div.name.slice(0, 100),
-      weight: div.weight,
-      description: (div.description || '').slice(0, 300),
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
+    ops.push({
+      subcollection: 'divisions',
+      docId: div.id,
+      data: {
+        id: div.id,
+        userId,
+        name: div.name.slice(0, 100),
+        weight: div.weight,
+        description: (div.description || '').slice(0, 300),
+      },
     });
   }
 
-  const finRef = doc(db, 'users', userId, 'financeState', 'current');
-  batch.set(finRef, {
-    id: 'current',
-    userId,
-    emergencyFundCurrent: Math.max(0, state.financeState.emergencyFundCurrent),
-    emergencyFundTarget: Math.max(0, state.financeState.emergencyFundTarget),
-    assets: state.financeState.assets.slice(0, 50),
-    liabilities: state.financeState.liabilities.slice(0, 50),
-    financialGoals: state.financeState.financialGoals.slice(0, 30),
-    customIncomeCategories: state.financeState.customIncomeCategories.slice(0, 30),
-    customExpenseCategories: state.financeState.customExpenseCategories.slice(0, 40),
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
+  ops.push({
+    subcollection: 'financeState',
+    docId: 'current',
+    data: {
+      id: 'current',
+      userId,
+      emergencyFundCurrent: Math.max(0, state.financeState.emergencyFundCurrent),
+      emergencyFundTarget: Math.max(0, state.financeState.emergencyFundTarget),
+      assets: state.financeState.assets.slice(0, 50),
+      liabilities: state.financeState.liabilities.slice(0, 50),
+      financialGoals: state.financeState.financialGoals.slice(0, 30),
+      customIncomeCategories: state.financeState.customIncomeCategories.slice(0, 30),
+      customExpenseCategories: state.financeState.customExpenseCategories.slice(0, 40),
+    },
   });
 
-  try {
-    await batch.commit();
-  } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, `users/${userId}/divisions`);
+  for (const k of state.kpis) {
+    if (!k.id || !k.target || k.target <= 0) continue;
+    ops.push({
+      subcollection: 'kpis',
+      docId: k.id,
+      data: {
+        id: k.id,
+        userId,
+        divisionId: k.divisionId,
+        name: k.name.slice(0, 160),
+        target: k.target,
+        actual: k.actual,
+        unit: (k.unit || 'unit').slice(0, 40),
+        weight: k.weight,
+        allowOverachievement: Boolean(k.allowOverachievement),
+        period: k.period,
+        evidence: (k.evidence || '').slice(0, 500),
+        notes: (k.notes || '').slice(0, 1000),
+      },
+    });
+  }
+
+  for (const v of state.visions) {
+    ops.push({
+      subcollection: 'visions',
+      docId: v.id,
+      data: {
+        id: v.id,
+        userId,
+        category: v.category,
+        title: v.title.slice(0, 160),
+        description: (v.description || v.title).slice(0, 2000),
+        targetYear: Math.min(2060, Math.max(2024, Number(v.targetYear) || 2035)),
+        priority: v.priority,
+        progress: Math.min(100, Math.max(0, Number(v.progress) || 0)),
+        linkedGoalIds: (v.linkedGoalIds || []).slice(0, 30),
+      },
+    });
+  }
+
+  for (const g of state.goals) {
+    ops.push({
+      subcollection: 'goals',
+      docId: g.id,
+      data: {
+        id: g.id,
+        userId,
+        level: g.level,
+        visionId: g.visionId || null,
+        parentId: g.parentId || null,
+        divisionId: g.divisionId,
+        title: g.title.slice(0, 180),
+        description: (g.description || '').slice(0, 1500),
+        startDate: g.startDate,
+        targetDate: g.targetDate,
+        baseline: g.baseline,
+        targetValue: g.targetValue,
+        actualValue: g.actualValue,
+        unit: (g.unit || '%').slice(0, 40),
+        priority: g.priority,
+        status: g.status,
+        postponedCount: Math.min(100, Math.max(0, Number(g.postponedCount) || 0)),
+        evidence: (g.evidence || '').slice(0, 600),
+        dependencyIds: (g.dependencyIds || []).slice(0, 20),
+      },
+    });
+  }
+
+  for (const a of state.actions) {
+    ops.push({
+      subcollection: 'actions',
+      docId: a.id,
+      data: {
+        id: a.id,
+        userId,
+        title: a.title.slice(0, 200),
+        horizon: a.horizon,
+        divisionId: a.divisionId,
+        kpiId: a.kpiId || null,
+        goalId: a.goalId || null,
+        deadline: a.deadline,
+        isTopPriority: Boolean(a.isTopPriority),
+        status: a.status,
+        notes: (a.notes || '').slice(0, 1000),
+      },
+    });
+  }
+
+  for (const l of state.dailyLogs) {
+    ops.push({
+      subcollection: 'dailyLogs',
+      docId: l.id,
+      data: {
+        id: l.id,
+        userId,
+        date: l.date,
+        time: l.time,
+        divisionId: l.divisionId,
+        category: l.category.slice(0, 80),
+        title: l.title.slice(0, 180),
+        numericValue: l.numericValue ?? null,
+        unit: l.unit ? l.unit.slice(0, 40) : null,
+        mood: Math.min(5, Math.max(1, Number(l.mood) || 3)),
+        satisfaction: Math.min(5, Math.max(1, Number(l.satisfaction) || 3)),
+        notes: (l.notes || '').slice(0, 1200),
+        photoThumbnail: sanitizePhotoThumbnail(l.photoThumbnail) || null,
+      },
+    });
+  }
+
+  for (const tx of state.transactions) {
+    if (!Number.isFinite(tx.amount) || tx.amount <= 0) continue;
+    ops.push({
+      subcollection: 'transactions',
+      docId: tx.id,
+      data: {
+        id: tx.id,
+        userId,
+        type: tx.type,
+        category: tx.category.slice(0, 80),
+        amount: tx.amount,
+        date: tx.date,
+        notes: (tx.notes || '').slice(0, 500),
+        dedupeKey: tx.dedupeKey ? tx.dedupeKey.slice(0, 160) : null,
+      },
+    });
+  }
+
+  for (const b of state.balanceAssessments) {
+    ops.push({
+      subcollection: 'balanceAssessments',
+      docId: b.id,
+      data: {
+        id: b.id,
+        userId,
+        period: b.period,
+        divisionId: b.divisionId,
+        importance: Math.min(5, Math.max(1, Number(b.importance) || 3)),
+        satisfaction: Math.min(5, Math.max(1, Number(b.satisfaction) || 3)),
+        hoursPerWeek: Math.min(168, Math.max(0, Number(b.hoursPerWeek) || 0)),
+        notes: (b.notes || '').slice(0, 600),
+      },
+    });
+  }
+
+  // Immutable snapshots: create-only during full sync (updates MUST go through atomic audited correction)
+  for (const s of state.snapshots) {
+    if (s.correctionCount !== 0) continue;
+    ops.push({
+      subcollection: 'snapshots',
+      docId: s.period,
+      createOnly: true,
+      data: {
+        id: s.period,
+        userId,
+        period: s.period,
+        locked: true,
+        overallKpiScore: s.overallKpiScore,
+        lifeBalanceScore: s.lifeBalanceScore,
+        dataCoveragePercent: s.dataCoveragePercent,
+        netWorth: s.netWorth,
+        savingsRatio: s.savingsRatio,
+        totalIncome: s.totalIncome,
+        totalExpenses: s.totalExpenses,
+        divisionScores: s.divisionScores,
+        correctionCount: 0,
+        summaryNote: (s.summaryNote || '').slice(0, 1500),
+      },
+    });
+  }
+
+  // Append-only audit records: create-only
+  for (const r of state.auditRecords) {
+    ops.push({
+      subcollection: 'auditRecords',
+      docId: r.id,
+      createOnly: true,
+      data: {
+        id: r.id,
+        userId,
+        snapshotId: r.snapshotId,
+        fieldPath: r.fieldPath.slice(0, 120),
+        oldValue: r.oldValue.slice(0, 500),
+        newValue: r.newValue.slice(0, 500),
+        reason: r.reason.slice(0, 600),
+      },
+    });
+  }
+
+  for (const rec of state.aiRecommendations.slice(0, 20)) {
+    ops.push({
+      subcollection: 'aiRecommendations',
+      docId: rec.id,
+      data: {
+        id: rec.id,
+        userId,
+        mode: rec.mode,
+        title: rec.title.slice(0, 200),
+        summary: rec.summary.slice(0, 4000),
+        confidenceLevel: rec.confidenceLevel,
+        items: rec.items.slice(0, 20),
+      },
+    });
+  }
+
+  // Step 3: Commit in safe chunks of <= 350 operations
+  const CHUNK_SIZE = 350;
+  for (let i = 0; i < ops.length; i += CHUNK_SIZE) {
+    const chunk = ops.slice(i, i + CHUNK_SIZE);
+    const batch = writeBatch(db);
+    let writesInBatch = 0;
+
+    for (const op of chunk) {
+      const existingMap = existingMaps.get(op.subcollection);
+      const existingCreatedAt = existingMap?.get(op.docId);
+      if (op.createOnly && existingCreatedAt !== undefined) {
+        continue;
+      }
+
+      const ref = doc(db, 'users', userId, op.subcollection, op.docId);
+      if (op.subcollection === 'auditRecords') {
+        batch.set(ref, {
+          ...op.data,
+          createdAt: serverTimestamp(),
+        });
+      } else {
+        batch.set(ref, {
+          ...op.data,
+          createdAt: existingCreatedAt !== undefined ? existingCreatedAt : serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+      writesInBatch++;
+    }
+
+    if (writesInBatch > 0) {
+      try {
+        await batch.commit();
+      } catch (err) {
+        handleFirestoreError(err, OperationType.WRITE, `users/${userId}/batch_${i}`);
+      }
+    }
   }
 }
 

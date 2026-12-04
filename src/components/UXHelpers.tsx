@@ -269,10 +269,13 @@ export const InlineOnboardingBanner: React.FC<InlineOnboardingBannerProps> = ({
           </div>
           <div>
             <h2 className="text-base font-semibold text-slate-900 dark:text-white">
-              Selamat datang di PERSONAL LIFE OS
+              Selamat datang di LIFORA
             </h2>
-            <p className="mt-0.5 text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
-              Aplikasi ini membantu Anda menjaga keseimbangan hidup dengan cara sederhana—cukup 3 langkah ringan:
+            <p className="text-xs font-medium text-teal-700 dark:text-teal-300">
+              Live Better. Stay Balanced. Build Your Future.
+            </p>
+            <p className="mt-1 text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
+              LIFORA membantu Anda menjaga keseimbangan hidup dengan cara sederhana—cukup 3 langkah ringan:
             </p>
           </div>
         </div>

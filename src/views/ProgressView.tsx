@@ -1702,7 +1702,7 @@ export const ProgressView: React.FC<ProgressViewProps> = ({ initialSubTab }) => 
                   type="button"
                   onClick={() =>
                     triggerDownload(
-                      `personal-life-os-${state.activePeriod}.csv`,
+                      `lifora-${state.activePeriod}.csv`,
                       exportSnapshotsAndTransactionsToCSV(state),
                       'text/csv;charset=utf-8;'
                     )
@@ -1715,7 +1715,7 @@ export const ProgressView: React.FC<ProgressViewProps> = ({ initialSubTab }) => 
                   type="button"
                   onClick={() =>
                     triggerDownload(
-                      `personal-life-os-${state.activePeriod}.json`,
+                      `lifora-${state.activePeriod}.json`,
                       exportLifeDataToJSON(state),
                       'application/json'
                     )

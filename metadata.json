@@ -1,6 +1,6 @@
 {
-  "name": "PERSONAL LIFE OS",
-  "description": "Your Life. Your Direction. Your Intelligence. Sistem operasi manajemen kehidupan holistik horizon 10 tahun dengan KPI Engine, Life Balance, Financial Center, dan AI Strategic Life Advisor.",
+  "name": "LIFORA",
+  "description": "LIFORA — Live Better. Stay Balanced. Build Your Future. Sistem manajemen kehidupan pribadi untuk menjaga keseimbangan kesehatan, keluarga, karier, keuangan, dan arah masa depan.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

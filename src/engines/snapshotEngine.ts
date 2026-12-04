@@ -116,8 +116,8 @@ export function exportLifeDataToJSON(state: LifeOSState): string {
   return JSON.stringify(
     {
       exportedAt: new Date().toISOString(),
-      application: 'PERSONAL LIFE OS',
-      version: '1.0',
+      application: 'LIFORA',
+      version: '2.0',
       data: state,
     },
     null,

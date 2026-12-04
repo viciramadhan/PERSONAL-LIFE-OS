@@ -15,9 +15,9 @@ export default defineConfig(() => {
         includeAssets: ['icon.svg', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'pwa-maskable-512x512.png'],
         manifest: {
           id: '/',
-          name: 'PERSONAL LIFE OS',
-          short_name: 'Life OS',
-          description: 'Your Life. Your Direction. Your Intelligence. Sistem operasi manajemen kehidupan holistik horizon 10 tahun.',
+          name: 'LIFORA',
+          short_name: 'LIFORA',
+          description: 'LIFORA — Live Better. Stay Balanced. Build Your Future. Aplikasi manajemen kehidupan pribadi yang tenang, seimbang, dan terarah.',
           theme_color: '#0B1120',
           background_color: '#0B1120',
           display: 'standalone',
@@ -101,6 +101,19 @@ export default defineConfig(() => {
         },
       },
     ],
+    build: {
+      rollupOptions: {
+        output: {
+          manualChunks(id) {
+            if (id.includes('node_modules/firebase/')) return 'vendor-firebase';
+            if (id.includes('node_modules/recharts/') || id.includes('node_modules/d3-')) {
+              return 'vendor-charts';
+            }
+            if (id.includes('node_modules/lucide-react/')) return 'vendor-icons';
+          },
+        },
+      },
+    },
     resolve: {
       alias: {
         '@': path.resolve(import.meta.dirname, '.'),

@@ -4,6 +4,8 @@ import {
   Compass,
   FileText,
   Loader2,
+  Lock,
+  LogIn,
   MessageSquare,
   PlusCircle,
   Send,
@@ -117,6 +119,8 @@ function renderFormattedReply(content: string) {
 export const AIAdvisorView: React.FC = () => {
   const {
     state,
+    authUser,
+    handleGoogleSignIn,
     kpiEvaluation,
     runAdvisorAnalysis,
     sendAdvisorChat,
@@ -149,13 +153,17 @@ export const AIAdvisorView: React.FC = () => {
   const handleSendChat = async (text?: string) => {
     const content = (text ?? chatInput).trim();
     if (!content || chatSending) return;
+    if (content.length > 1500) {
+      setErrorMsg('Pertanyaan maksimal 1.500 karakter agar tetap fokus.');
+      return;
+    }
     setChatInput('');
     setChatSending(true);
     setErrorMsg(null);
     const res = await sendAdvisorChat(content);
     setChatSending(false);
     if (!res.ok) {
-      setErrorMsg(res.error || 'Maaf, AI Advisor sedang tidak bisa dihubungi.');
+      setErrorMsg(res.error || 'Maaf, AI Advisor LIFORA sedang tidak bisa dihubungi.');
       showToast('error', res.error || 'Gagal menghubungi AI Advisor.');
       return;
     }
@@ -182,12 +190,12 @@ export const AIAdvisorView: React.FC = () => {
     const res = await runAdvisorAnalysis(modeToRun, assumptions);
     setAnalyzing(false);
     if (!res.ok || !res.recommendation) {
-      setErrorMsg(res.error || 'Gagal membuat analisis dari AI Advisor.');
+      setErrorMsg(res.error || 'Gagal membuat analisis dari AI Advisor LIFORA.');
       showToast('error', res.error || 'Gagal membuat analisis.');
       return;
     }
     setActiveReport(res.recommendation);
-    showToast('success', 'Analisis selesai disusun berdasarkan data Anda.');
+    showToast('success', 'Analisis LIFORA selesai disusun berdasarkan data Anda.');
   };
 
   const handleAdopt = (item: AIRecommendationItem, key: string) => {
@@ -205,15 +213,15 @@ export const AIAdvisorView: React.FC = () => {
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
         <div>
           <p className="text-xs font-medium text-teal-600 dark:text-teal-400">
-            Asisten Pribadi · {periodLabel}
+            Asisten Pribadi LIFORA · {periodLabel}
           </p>
           <div className="flex items-center gap-2 mt-1">
             <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
               AI Advisor
             </h1>
             <InfoTooltip
-              label="Tentang AI Advisor"
-              explanation="AI Advisor membaca catatan kehidupan, keuangan, dan target Anda yang sudah tersimpan untuk memberi saran yang tenang dan realistis. AI tidak pernah mengarang data atau mengubah catatan tanpa izin Anda."
+              label="Tentang AI Advisor LIFORA"
+              explanation="AI Advisor LIFORA membaca catatan kehidupan, keuangan, dan target Anda yang sudah tersimpan untuk memberi saran yang tenang dan realistis. AI tidak pernah mengarang data atau mengubah catatan tanpa izin Anda."
             />
           </div>
           <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
@@ -222,7 +230,7 @@ export const AIAdvisorView: React.FC = () => {
             <span className="font-mono tabular-nums font-medium text-slate-700 dark:text-slate-200">
               {Math.round(kpiEvaluation.dataCoveragePercent)}%
             </span>
-            ) · Kendali penuh tetap di tangan Anda.
+            ) · Dilindungi autentikasi akun Google & batas aman.
           </p>
         </div>
 
@@ -254,6 +262,33 @@ export const AIAdvisorView: React.FC = () => {
           </button>
         </div>
       </div>
+
+      {/* Clear, calm authentication gate for protected AI endpoints */}
+      {!authUser && (
+        <section className="rounded-2xl border border-teal-500/30 bg-teal-50/70 dark:bg-teal-950/30 p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="flex items-start gap-3">
+            <div className="w-9 h-9 rounded-xl bg-teal-600/15 text-teal-700 dark:text-teal-300 flex items-center justify-center shrink-0">
+              <Lock className="w-4 h-4" />
+            </div>
+            <div>
+              <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
+                Masuk dengan Google untuk mengaktifkan AI Advisor LIFORA
+              </h2>
+              <p className="mt-0.5 text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                Demi melindungi privasi data pribadi dan keamanan layanan AI, setiap permintaan ke AI Advisor diverifikasi dengan sesi akun Google Anda.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={handleGoogleSignIn}
+            className="min-h-[44px] px-4 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs font-semibold inline-flex items-center justify-center gap-2 shrink-0 cursor-pointer"
+          >
+            <LogIn className="w-4 h-4" />
+            Masuk dengan Google
+          </button>
+        </section>
+      )}
 
       {errorMsg && (
         <div

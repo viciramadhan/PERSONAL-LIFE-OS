@@ -218,7 +218,7 @@ export function createDefaultKpisForPeriod(
   }));
 }
 
-export function createEmptyWorkspaceState(userId = 'local-user', displayName = 'Pengguna Life OS', email = ''): LifeOSState {
+export function createEmptyWorkspaceState(userId = 'local-user', displayName = 'Pengguna LIFORA', email = ''): LifeOSState {
   const now = new Date().toISOString();
   return {
     profile: {

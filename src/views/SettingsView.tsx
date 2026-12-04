@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   ArrowLeft,
   BookOpen,
@@ -24,6 +24,7 @@ import {
   exportSnapshotsAndTransactionsToCSV,
 } from '../engines/snapshotEngine';
 import { PWAInstallButton } from '../components/SystemShellControls';
+import { LiforaLogo } from '../components/LiforaLogo';
 import { ConfirmDialog } from '../components/UXHelpers';
 
 interface SettingsViewProps {
@@ -31,11 +32,22 @@ interface SettingsViewProps {
   onReplayOnboarding: () => void;
 }
 
+const SYNC_STATUS_LABEL: Record<string, string> = {
+  local: 'Mode Lokal (Perangkat)',
+  syncing: 'Sedang menyinkronkan...',
+  synced: 'Tersinkron ke Cloud',
+  offline: 'Offline — Menunggu Koneksi',
+  error: 'Gagal Sinkronisasi (Tersimpan Lokal)',
+};
+
 export const SettingsView: React.FC<SettingsViewProps> = ({ onBack, onReplayOnboarding }) => {
   const {
     state,
     authUser,
     syncStatus,
+    pendingSync,
+    syncError,
+    lastSyncedAt,
     geminiVerified,
     handleGoogleSignIn,
     handleSignOut,
@@ -54,6 +66,20 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack, onReplayOnbo
   const [confirmResetOpen, setConfirmResetOpen] = useState(false);
   const [showAuditDetails, setShowAuditDetails] = useState(false);
 
+  // Keep form synchronized whenever profile updates from cloud sync or workspace reset
+  useEffect(() => {
+    setDisplayName(state.profile.displayName);
+    setMonthlyBudget(state.profile.monthlyExpenseBudget);
+    setEfMonths(state.profile.emergencyFundTargetMonths);
+    setTargetSavings(state.profile.targetSavingsRatio);
+  }, [
+    state.profile.displayName,
+    state.profile.monthlyExpenseBudget,
+    state.profile.emergencyFundTargetMonths,
+    state.profile.targetSavingsRatio,
+    state.profile.updatedAt,
+  ]);
+
   const [auditReport, setAuditReport] = useState<FullAuditReport>(() =>
     runComprehensiveAudit({
       firebaseAuthenticated: Boolean(authUser),
@@ -64,7 +90,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack, onReplayOnbo
   const handleSaveProfile = (e: React.FormEvent) => {
     e.preventDefault();
     updateProfile({
-      displayName: displayName.trim() || 'Pengguna Life OS',
+      displayName: displayName.trim() || 'Pengguna LIFORA',
       monthlyExpenseBudget: Math.max(0, Number(monthlyBudget) || 0),
       emergencyFundTargetMonths: Math.min(60, Math.max(1, Number(efMonths) || 6)),
       targetSavingsRatio: Math.min(100, Math.max(0, Number(targetSavings) || 20)),
@@ -80,7 +106,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack, onReplayOnbo
     setShowAuditDetails(true);
     showToast(
       rep.failCount === 0 ? 'success' : 'error',
-      `Pemeriksaan selesai: ${rep.passCount} Lulus, ${rep.failCount} Gagal, ${rep.notTestedCount} Belum Diuji.`
+      `Pemeriksaan LIFORA selesai: ${rep.passCount} PASS, ${rep.failCount} FAIL, ${rep.notTestedCount} NOT TESTED.`
     );
   };
 
@@ -114,25 +140,30 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack, onReplayOnbo
             Profil & Pengaturan
           </h1>
           <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
-            Kelola akun cloud, target pribadi, cadangan data, panduan singkat, dan pemeriksaan kualitas perhitungan.
+            Kelola akun Google, sinkronisasi cloud, target pribadi, cadangan data, dan pemeriksaan kualitas LIFORA.
           </p>
         </div>
       </div>
 
       {/* Akun Google & Sinkronisasi Cloud */}
-      <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/75 p-5 sm:p-6">
+      <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/75 p-5 sm:p-6 space-y-3">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div className="flex items-start gap-3">
             <Cloud className="w-5 h-5 text-teal-600 dark:text-teal-400 mt-0.5 shrink-0" />
             <div>
               <h2 className="text-base font-semibold text-slate-900 dark:text-white">
-                Sinkronisasi Akun & Cloud
+                Sinkronisasi Akun & Cloud LIFORA
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 leading-relaxed">
                 {authUser
-                  ? `Masuk sebagai ${authUser.displayName || authUser.email} (${authUser.email}) · Status: ${syncStatus}`
-                  : 'Saat ini data tersimpan aman di perangkat Anda (tetap bisa dipakai tanpa internet). Masuk dengan Google agar data tersinkron lintas perangkat.'}
+                  ? `Masuk sebagai ${authUser.displayName || authUser.email} (${authUser.email}) · ${SYNC_STATUS_LABEL[syncStatus] || syncStatus}`
+                  : 'Data tersimpan aman di perangkat Anda (tetap bisa dipakai tanpa internet). Masuk dengan Google untuk sinkronisasi lintas perangkat dan mengaktifkan AI Advisor.'}
               </p>
+              {authUser && lastSyncedAt && (
+                <p className="text-[11px] text-slate-400 mt-1">
+                  Sinkronisasi terakhir: {new Date(lastSyncedAt).toLocaleString('id-ID')}
+                </p>
+              )}
             </div>
           </div>
 
@@ -145,7 +176,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack, onReplayOnbo
                   onClick={syncNow}
                   className="min-h-[44px] inline-flex items-center gap-1.5 px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs sm:text-sm font-medium text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
                 >
-                  <RefreshCw className="w-4 h-4" /> Sinkronkan
+                  <RefreshCw className={`w-4 h-4 ${syncStatus === 'syncing' ? 'animate-spin' : ''}`} />
+                  Sinkronkan
                 </button>
                 <button
                   type="button"
@@ -166,6 +198,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack, onReplayOnbo
             )}
           </div>
         </div>
+
+        {authUser && (syncError || pendingSync) && (
+          <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-800 dark:text-amber-200">
+            {syncError || 'Ada perubahan lokal yang belum tersinkron. Tekan Sinkronkan saat koneksi internet tersedia.'}
+          </div>
+        )}
       </section>
 
       {/* Profile + Data Ownership */}
@@ -200,6 +238,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack, onReplayOnbo
               <label className="block text-xs text-slate-500 mb-1">Nama Panggilan Anda</label>
               <input
                 type="text"
+                maxLength={120}
                 value={displayName}
                 onChange={(e) => setDisplayName(e.target.value)}
                 placeholder="Contoh: Arif Pratama"
@@ -216,7 +255,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack, onReplayOnbo
                 min={0}
                 value={monthlyBudget}
                 onChange={(e) => setMonthlyBudget(Number(e.target.value))}
-                className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3.5 py-2 text-sm font-mono text-slate-900 dark:text-white"
+                className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3.5 py-2 text-sm font-mono tabular-nums text-slate-900 dark:text-white"
               />
             </div>
             <div className="grid grid-cols-2 gap-3">
@@ -230,7 +269,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack, onReplayOnbo
                   max={60}
                   value={efMonths}
                   onChange={(e) => setEfMonths(Number(e.target.value))}
-                  className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-sm font-mono text-slate-900 dark:text-white"
+                  className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-sm font-mono tabular-nums text-slate-900 dark:text-white"
                 />
               </div>
               <div>
@@ -243,7 +282,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack, onReplayOnbo
                   max={100}
                   value={targetSavings}
                   onChange={(e) => setTargetSavings(Number(e.target.value))}
-                  className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-sm font-mono text-slate-900 dark:text-white"
+                  className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-sm font-mono tabular-nums text-slate-900 dark:text-white"
                 />
               </div>
             </div>
@@ -266,7 +305,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack, onReplayOnbo
             </h2>
           </div>
           <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-            Seluruh catatan adalah milik Anda sepenuhnya. Anda dapat mengunduh cadangan, mencoba data contoh, menampilkan ulang panduan memulai, atau mengosongkan ruang kerja.
+            Seluruh catatan adalah milik Anda sepenuhnya. Unduh cadangan berkala, muat data contoh, tampilkan panduan singkat, atau kosongkan ruang kerja lokal.
           </p>
 
           <div className="flex flex-wrap gap-2.5">
@@ -281,7 +320,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack, onReplayOnbo
               type="button"
               onClick={() =>
                 triggerDownload(
-                  `personal-life-os-backup-${state.activePeriod}.json`,
+                  `lifora-backup-${state.activePeriod}.json`,
                   exportLifeDataToJSON(state),
                   'application/json'
                 )
@@ -294,7 +333,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack, onReplayOnbo
               type="button"
               onClick={() =>
                 triggerDownload(
-                  `personal-life-os-export-${state.activePeriod}.csv`,
+                  `lifora-export-${state.activePeriod}.csv`,
                   exportSnapshotsAndTransactionsToCSV(state),
                   'text/csv;charset=utf-8;'
                 )
@@ -324,7 +363,28 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack, onReplayOnbo
         </div>
       </div>
 
-      {/* Pemeriksaan Kualitas Perhitungan & Simulasi 12 Bulan (preserved in submenu!) */}
+      {/* Tentang LIFORA */}
+      <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/75 p-5 sm:p-6">
+        <div className="flex items-start gap-3.5">
+          <LiforaLogo size="lg" />
+          <div className="space-y-1.5">
+            <h2 className="text-base font-bold tracking-tight text-slate-900 dark:text-white">
+              Tentang LIFORA
+            </h2>
+            <p className="text-xs font-medium text-teal-600 dark:text-teal-400">
+              LIFORA — Live Better. Stay Balanced. Build Your Future.
+            </p>
+            <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed max-w-3xl">
+              Hidup yang lebih baik bukan semata-mata tentang memaksimalkan produktivitas, melainkan membangun kehidupan yang seimbang, bermakna, sehat secara finansial, dan berkelanjutan untuk 1, 3, 5, hingga 10 tahun ke depan.
+            </p>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+              Privasi & Keamanan: Data Anda terisolasi per akun pada Firestore, aman digunakan offline, dan akses AI Advisor diverifikasi secara langsung oleh server.
+            </p>
+          </div>
+        </div>
+      </section>
+
+      {/* Pemeriksaan Kualitas Perhitungan & Simulasi 12 Bulan */}
       <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/75 p-5 sm:p-6 space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="flex items-start gap-2.5">
@@ -334,7 +394,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack, onReplayOnbo
                 Pemeriksaan Akurasi Perhitungan & Simulasi 12 Bulan
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                Memastikan rumus skor, bobot 100%, anti-duplikasi transaksi, dan keamanan rekap bulanan tetap akurat:{' '}
+                Memastikan rumus skor, bobot 100%, anti-duplikasi transaksi, sinkronisasi aman, dan rekap bulanan tetap akurat:{' '}
                 <strong className="text-emerald-600 dark:text-emerald-400">
                   {auditReport.passCount} PASS
                 </strong>{' '}
@@ -373,25 +433,25 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack, onReplayOnbo
             <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs border-y border-slate-100 dark:border-slate-800 py-3.5">
               <div>
                 <p className="text-slate-500">Rekap Terkunci</p>
-                <p className="font-mono font-semibold text-slate-900 dark:text-white mt-0.5">
+                <p className="font-mono tabular-nums font-semibold text-slate-900 dark:text-white mt-0.5">
                   {auditReport.simulationSummary.snapshotsLocked} / 12 bulan
                 </p>
               </div>
               <div>
                 <p className="text-slate-500">Duplikat Dicegah</p>
-                <p className="font-mono font-semibold text-teal-600 dark:text-teal-400 mt-0.5">
+                <p className="font-mono tabular-nums font-semibold text-teal-600 dark:text-teal-400 mt-0.5">
                   {auditReport.simulationSummary.duplicatesBlocked} transaksi
                 </p>
               </div>
               <div>
                 <p className="text-slate-500">Ubah Riwayat Dicegah</p>
-                <p className="font-mono font-semibold text-slate-900 dark:text-white mt-0.5">
+                <p className="font-mono tabular-nums font-semibold text-slate-900 dark:text-white mt-0.5">
                   {auditReport.simulationSummary.historicalMutationsBlocked} percobaan
                 </p>
               </div>
               <div>
                 <p className="text-slate-500">Aset Bersih Akhir Tahun</p>
-                <p className="font-mono font-semibold text-slate-900 dark:text-white mt-0.5">
+                <p className="font-mono tabular-nums font-semibold text-slate-900 dark:text-white mt-0.5">
                   {formatIDR(auditReport.simulationSummary.finalNetWorth, true)}
                 </p>
               </div>

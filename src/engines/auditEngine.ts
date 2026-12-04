@@ -13,13 +13,21 @@ import { analyzeLifeBalance, calculatePriorityGap, classifyPriorityGap } from '.
 import { buildTransactionDedupeKey, computeFinancialSummary } from './financialEngine';
 import { detectEarlyWarnings } from './earlyWarningEngine';
 import { correctLockedSnapshot, createMonthlySnapshot } from './snapshotEngine';
+import { mergeLocalAndCloudState, sanitizePhotoThumbnail } from './syncEngine';
 import type { DivisionId, KPIIndicator, LifeOSState } from '../types/lifeos';
 
 export type AuditStatus = 'PASS' | 'FAIL' | 'NOT TESTED';
 
 export interface AuditTestResult {
   id: string;
-  category: 'KPI Engine' | 'Life Balance' | 'Financial Center' | 'History & Audit' | 'Simulasi 12 Bulan' | 'Keamanan & Integrasi';
+  category:
+    | 'KPI Engine'
+    | 'Life Balance'
+    | 'Financial Center'
+    | 'History & Audit'
+    | 'Simulasi 12 Bulan'
+    | 'Sinkronisasi & Isolasi'
+    | 'Keamanan & Integrasi';
   name: string;
   status: AuditStatus;
   detail: string;
@@ -371,6 +379,126 @@ export function runComprehensiveAudit(options?: {
     'Early Warning System aktif mendeteksi anomali lintas bulan (Kesehatan, Keluarga, Anggaran)',
     simAlerts.length >= 2,
     `${simAlerts.length} peringatan terdeteksi pada bulan ke-12: ${simAlerts.map((a) => a.ruleCode).join(', ')}`
+  );
+
+  // 9. Conflict-safe Sync, Cross-User Isolation, & Photo Sanitization Tests
+  const localNewer = createEmptyWorkspaceState(userId, 'Arif Lokal Baru');
+  localNewer.profile.updatedAt = '2026-06-02T10:00:00.000Z';
+  localNewer.dailyLogs = [
+    {
+      id: 'log-offline-1',
+      userId,
+      date: '2026-06-02',
+      time: '08:00',
+      divisionId: 'health',
+      category: 'Olahraga',
+      title: 'Olahraga Pagi Offline',
+      mood: 5,
+      satisfaction: 5,
+      notes: 'Disimpan saat offline',
+      createdAt: '2026-06-02T08:00:00.000Z',
+      updatedAt: '2026-06-02T08:00:00.000Z',
+    },
+  ];
+  const cloudOlder = createEmptyWorkspaceState(userId, 'Arif Cloud Lama');
+  cloudOlder.profile.updatedAt = '2026-06-01T10:00:00.000Z';
+  const mergeRes = mergeLocalAndCloudState(localNewer, cloudOlder, userId);
+  add(
+    'SYNC-01',
+    'Sinkronisasi & Isolasi',
+    'Merge lokal+cloud mempertahankan edit offline yang lebih baru (tidak tertimpa)',
+    mergeRes.hasLocalNewer &&
+      !mergeRes.isolatedDifferentUser &&
+      mergeRes.merged.profile.displayName === 'Arif Lokal Baru' &&
+      mergeRes.merged.dailyLogs.some((l) => l.id === 'log-offline-1'),
+    `DisplayName=${mergeRes.merged.profile.displayName}, HasLocalNewer=${mergeRes.hasLocalNewer}, OfflineLogs=${mergeRes.merged.dailyLogs.length}`
+  );
+
+  const userALocal = createEmptyWorkspaceState('user-A-secret', 'Akun A');
+  userALocal.transactions.push({
+    id: 'tx-user-a',
+    userId: 'user-A-secret',
+    type: 'income',
+    category: 'Gaji',
+    amount: 99_000_000,
+    date: '2026-06-01',
+    notes: 'Rahasia Akun A',
+    createdAt: '2026-06-01T00:00:00.000Z',
+    updatedAt: '2026-06-01T00:00:00.000Z',
+  });
+  const userBCloud = createEmptyWorkspaceState('user-B-clean', 'Akun B');
+  const isoRes = mergeLocalAndCloudState(userALocal, userBCloud, 'user-B-clean');
+  add(
+    'SYNC-02',
+    'Sinkronisasi & Isolasi',
+    'Isolasi ketat lintas akun mencegah data lokal Akun A bocor ke Akun B',
+    isoRes.isolatedDifferentUser &&
+      !isoRes.hasLocalNewer &&
+      isoRes.merged.profile.displayName === 'Akun B' &&
+      isoRes.merged.transactions.length === 0,
+    `Isolated=${isoRes.isolatedDifferentUser}, MergedTx=${isoRes.merged.transactions.length}, Owner=${isoRes.merged.profile.displayName}`
+  );
+
+  const dedupeLocal = createEmptyWorkspaceState(userId);
+  const dedupeCloud = createEmptyWorkspaceState(userId);
+  const sharedKey = buildTransactionDedupeKey('expense', 'Makan', 50000, '2026-06-02', 'Siang');
+  dedupeLocal.transactions = [
+    {
+      id: 'tx-local-id',
+      userId,
+      type: 'expense',
+      category: 'Makan',
+      amount: 50000,
+      date: '2026-06-02',
+      notes: 'Siang',
+      dedupeKey: sharedKey,
+      createdAt: '2026-06-02T05:00:00.000Z',
+      updatedAt: '2026-06-02T05:00:00.000Z',
+    },
+  ];
+  dedupeCloud.transactions = [
+    {
+      id: 'tx-cloud-id',
+      userId,
+      type: 'expense',
+      category: 'Makan',
+      amount: 50000,
+      date: '2026-06-02',
+      notes: 'Siang',
+      dedupeKey: sharedKey,
+      createdAt: '2026-06-02T05:00:00.000Z',
+      updatedAt: '2026-06-02T05:00:00.000Z',
+    },
+  ];
+  if (janSnapshot) {
+    dedupeCloud.snapshots = [janSnapshot];
+    dedupeLocal.snapshots = [{ ...janSnapshot, correctionCount: 1, summaryNote: 'Terkoreksi' }];
+  }
+  const dedupeRes = mergeLocalAndCloudState(dedupeLocal, dedupeCloud, userId);
+  add(
+    'SYNC-03',
+    'Sinkronisasi & Isolasi',
+    'Deduplikasi transaksi & preservasi snapshot terkunci saat rekonsiliasi cloud',
+    dedupeRes.merged.transactions.length === 1 &&
+      dedupeRes.merged.snapshots[0]?.correctionCount === 1,
+    `Transaksi hasil merge=${dedupeRes.merged.transactions.length} (duplikat dibuang), CorrectionCount=${dedupeRes.merged.snapshots[0]?.correctionCount}`
+  );
+
+  const validJpeg = 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/';
+  const badJs = 'javascript:alert(1)';
+  const badSvg = 'data:image/svg+xml;base64,PHN2Zz48c2NyaXB0Pjwvc2NyaXB0Pjwvc3ZnPg==';
+  const badHtml = 'data:text/html;base64,PHNjcmlwdD48L3NjcmlwdD4=';
+  const oversized = `data:image/png;base64,${'A'.repeat(130_000)}`;
+  add(
+    'SEC-04',
+    'Keamanan & Integrasi',
+    'Sanitasi foto thumbnail menolak javascript:, SVG, HTML, dan ukuran berlebih',
+    sanitizePhotoThumbnail(validJpeg) === validJpeg &&
+      sanitizePhotoThumbnail(badJs) === undefined &&
+      sanitizePhotoThumbnail(badSvg) === undefined &&
+      sanitizePhotoThumbnail(badHtml) === undefined &&
+      sanitizePhotoThumbnail(oversized) === undefined,
+    'JPEG/PNG/WebP aman diterima; javascript:/SVG/HTML/>120KB ditolak.'
   );
 
   // Integration statuses (transparent PASS / NOT TESTED when offline/unauthenticated)
